@@ -1,0 +1,63 @@
+# Create the elastic-statistics-secrets Secret before applying this manifest.
+# It must contain ELASTIC_USERNAME, ELASTIC_PASSWORD, and (when the
+# statistics destination uses other credentials)
+# INDICES_STATISTICS_ELASTIC_USERNAME and INDICES_STATISTICS_ELASTIC_PASSWORD.
+# Place CA_CERTS there too when TLS uses a private CA; mount the referenced
+# certificate files into the containers.
+# It must also contain S3_REPOSITORY_NAME for ss, ps, or rsid. Add other
+# sensitive settings there as needed.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: elastic-statistics-config
+data:
+  ELASTIC_HOST: https://elasticsearch.default.svc.cluster.local
+  # Uncomment to store statistics on another cluster instead of ELASTIC_HOST.
+  # INDICES_STATISTICS_ELASTIC_HOST: https://statistics-elasticsearch.default.svc.cluster.local
+  # INDICES_STATISTICS_ES_PORT: "9200"
+  # INDICES_STATISTICS_KIBANA_HOST: https://kibana.statistics.example.internal
+  # INDICES_STATISTICS_KIBANA_PORT: "5601"
+  ES_PORT: "9200"
+  ACTIONS: is,ss,nolc
+  INDEX: "*"
+  LOG_LEVEL: INFO
+  LOG_HOURLY: "false"
+  S3_REPOSITORY_ENDPOINT: http://minio.default.svc.cluster.local:9000
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: elastic-statistics
+spec:
+  schedule: "0 * * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      template:
+        spec:
+          restartPolicy: Never
+          initContainers:
+            # This deployment only defines Elasticsearch settings. Use "setup"
+            # after supplying the Kibana settings above to create its dashboards too.
+            - name: setup
+              image: devopsmanagereu/elastic-statistics:latest
+              imagePullPolicy: Always
+              args: ["setup_elasticsearch"]
+              envFrom:
+                - configMapRef:
+                    name: elastic-statistics-config
+                - secretRef:
+                    name: elastic-statistics-secrets
+          containers:
+            # The image dispatches ACTIONS in this order: is, ss, then analytics.
+            - name: statistics
+              image: devopsmanagereu/elastic-statistics:latest
+              imagePullPolicy: Always
+              envFrom:
+                - configMapRef:
+                    name: elastic-statistics-config
+                - secretRef:
+                    name: elastic-statistics-secrets

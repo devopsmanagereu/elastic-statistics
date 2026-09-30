@@ -1,0 +1,9 @@
+# From the repository root. The second command dispatches the actions in ACTIONS
+# from run_src/.env in this order: indices_statistics, snapshots_statistics,
+# data_analytics. For example, ACTIONS=is,ss,nolc runs all three.
+
+docker run --rm --env-file ./run_src/.env devopsmanagereu/elastic-statistics:latest setup
+docker run --rm --env-file ./run_src/.env devopsmanagereu/elastic-statistics:latest
+
+# with CA
+docker run --rm --env-file ./run_src/.env -v ./ca.crt:/var/run/ca.crt devopsmanagereu/elastic-statistics:latest setup

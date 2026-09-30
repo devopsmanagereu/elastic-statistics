@@ -1,0 +1,41 @@
+[project]
+name = "elastic-statistics"
+version = "0.4.0"
+description = "Elastic indices a snapshot stastics for better cluster operation"
+readme = "README.md"
+requires-python = ">=3.14"
+dependencies = [
+    "datetime>=6.0",
+    "dotenv>=0.9.9",
+    "elastic-transport>=9.4.2",
+    "elasticsearch9>=9.5.1",
+    "elastic_transport>=9.4.2",
+    "pytz>=2026.3.post1",
+]
+
+[dependency-groups]
+test = [
+    "pytest>=9.0.0",
+]
+
+[project.scripts]
+elastic-statistics = "elastic-statistics:main"
+
+[tool.uv]
+package = false
+default-groups = ["test"]
+
+[tool.elastic-statistics]
+image_repository = "devopsmanagereu"
+
+[build-system]
+requires = ["uv_build>=0.12.15,<0.13.0"]
+build-backend = "uv_build"
+
+[tool.pytest.ini_options]
+pythonpath = ["src", "build_src"]
+testpaths = ["tests"]
+markers = [
+    "unit: isolated unit tests that do not use external services",
+    "e2e: end-to-end tests requiring a running Elasticsearch instance",
+]
