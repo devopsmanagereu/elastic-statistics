@@ -5,13 +5,69 @@ from datetime import datetime
 from typing import Any, Mapping
 
 from BaseStatistics import BaseStatistics
+from BaseStatistics import normalize_datetime_to_utc
+
+
+INDEX_STATISTICS_DOCUMENT_FIELDS = frozenset(
+    {
+        "@timestamp",
+        "cluster_uuid",
+        "last_update",
+        "last_seen",
+        "index",
+        "data_stream",
+        "state",
+        "state_details",
+        "rollover_alias",
+        "alias",
+        "aliases",
+        "alias_found",
+        "creation_date",
+        "creation_date_as_string",
+        "rollover_date",
+        "rollover_date_as_string",
+        "timestamp_min",
+        "timestamp_min_as_string",
+        "timestamp_max",
+        "timestamp_max_as_string",
+        "docs_count",
+        "store_size_in_mb",
+        "pri_store_size_in_mb",
+        "fields_count",
+        "is_write_index",
+        "time_range",
+        "timestamp_range_hours",
+        "timestamp_range_days",
+        "docs_per_hour",
+        "mb_per_hour",
+        "log_size_avg_in_kb",
+        "rename_pattern",
+        "rename_replacement",
+        # Data-stream metadata used to be written as top-level fields. It now
+        # belongs only inside the ECS-compatible ``data_stream`` object.
+        "type",
+        "dataset",
+        "namespace",
+        # These legacy fields are deliberately ignored during deserialization.
+        # They used to be written by index statistics but are no longer part of
+        # the document contract, so the next write removes them from the source.
+        "snapshots",
+        "latest_snapshot",
+        "snapshot_count",
+    }
+)
 
 
 def _parse_datetime(value: Any) -> datetime | None:
     """Convert an Elasticsearch ISO date value to ``datetime``."""
-    if value is None or isinstance(value, datetime):
+    if value is None:
         return value
-    return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    parsed_value = (
+        value
+        if isinstance(value, datetime)
+        else datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    )
+    return normalize_datetime_to_utc(parsed_value)
 
 
 def _as_int(value: Any, default: int | None = None) -> int | None:
@@ -22,6 +78,26 @@ def _as_int(value: Any, default: int | None = None) -> int | None:
 def _as_float(value: Any, default: float | None = None) -> float | None:
     """Convert an Elasticsearch response value to a floating-point number."""
     return default if value is None else float(value)
+
+
+def _parse_data_stream(value: Any) -> dict[str, str] | None:
+    """Normalize current and legacy data-stream values to the ECS object form."""
+    if isinstance(value, Mapping):
+        fields = {
+            field_name: value.get(field_name)
+            for field_name in ("type", "dataset", "namespace")
+        }
+        if all(
+            isinstance(field_value, str) and field_value
+            for field_value in fields.values()
+        ):
+            return fields
+        return None
+    if isinstance(value, str):
+        parts = value.split("-")
+        if len(parts) == 3 and all(parts):
+            return dict(zip(("type", "dataset", "namespace"), parts))
+    return None
 
 
 @dataclass(slots=True)
@@ -35,6 +111,8 @@ class IndexStatistics(BaseStatistics):
 
     # Identity and lifecycle
     index: str
+    data_stream: dict[str, str] | None = None
+    index_metadata: dict[str, str] = field(default_factory=dict, repr=False)
     state: str | None = None
     state_details: list[str] = field(default_factory=list)
     rollover_alias: str | None = None
@@ -63,12 +141,10 @@ class IndexStatistics(BaseStatistics):
     mb_per_hour: float = 0
     log_size_avg_in_kb: float = 0
 
-    # Restore and snapshot information
+    # Restore information
     rename_pattern: str | None = None
     rename_replacement: str | None = None
-    snapshots: list[str] = field(default_factory=list)
     latest_snapshot: str | None = None
-    snapshot_count: int = 0
 
     @property
     def avg_log_size_in_mb(self) -> float:
@@ -86,7 +162,6 @@ class IndexStatistics(BaseStatistics):
     def from_source(cls, source: Mapping[str, Any]) -> "IndexStatistics":
         """Create an instance from an Elasticsearch ``_source`` document."""
         aliases = source.get("alias", source.get("aliases", [])) or []
-        snapshots = source.get("snapshots", []) or []
         timestamp = _parse_datetime(source["@timestamp"])
         if timestamp is None:
             raise ValueError("Index statistics documents require a non-null @timestamp.")
@@ -94,6 +169,12 @@ class IndexStatistics(BaseStatistics):
             index=source["index"],
             timestamp=timestamp,
             cluster_uuid=source["cluster_uuid"],
+            data_stream=_parse_data_stream(source.get("data_stream")),
+            index_metadata={
+                field_name: field_value
+                for field_name, field_value in source.items()
+                if field_name not in INDEX_STATISTICS_DOCUMENT_FIELDS
+            },
             state=source.get("state"),
             state_details=list(source.get("state_details", [])),
             rollover_alias=source.get("rollover_alias"),
@@ -103,6 +184,7 @@ class IndexStatistics(BaseStatistics):
             rollover_date=_as_int(source.get("rollover_date")),
             rollover_date_as_string=_parse_datetime(source.get("rollover_date_as_string")),
             last_update=_parse_datetime(source.get("last_update")),
+            last_seen=_parse_datetime(source.get("last_seen")),
             timestamp_min=_as_float(source.get("timestamp_min")),
             timestamp_min_as_string=_parse_datetime(source.get("timestamp_min_as_string")),
             timestamp_max=_as_float(source.get("timestamp_max")),
@@ -120,14 +202,18 @@ class IndexStatistics(BaseStatistics):
             log_size_avg_in_kb=_as_float(source.get("log_size_avg_in_kb"), 0),
             rename_pattern=source.get("rename_pattern"),
             rename_replacement=source.get("rename_replacement"),
-            snapshots=list(snapshots),
             latest_snapshot=source.get("latest_snapshot"),
-            snapshot_count=_as_int(source.get("snapshot_count"), len(snapshots)),
         )
 
     def to_document(self) -> dict[str, Any]:
         """Convert this instance to a document ready for Elasticsearch indexing."""
         document = super().to_document()
+        # Scripted updates retain JSON numeric types. Epoch-millisecond dates
+        # must be longs rather than doubles, whose exponent notation is rejected.
+        for field_name in ("timestamp_min", "timestamp_max"):
+            if field_name in document:
+                document[field_name] = int(document[field_name])
+        document.update(document.pop("index_metadata", {}))
         document["alias"] = document.pop("aliases", [])
         document["alias_found"] = bool(document["alias"])
         return document

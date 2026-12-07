@@ -1,6 +1,7 @@
 """Centralized application configuration from ``.env`` and command-line options."""
 
 import argparse
+import json
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 import os
@@ -9,12 +10,15 @@ from typing import Any
 
 from dotenv import load_dotenv
 
-from action_registry import SNAPSHOT_REPOSITORY_ACTIONS
-from action_registry import VALID_ACTIONS
+from action_registry import DATA_ANALYTICS_MODULE
+from action_registry import MODULES
+from action_registry import SNAPSHOT_REPOSITORY_ANALYTICS_METHODS
+from action_registry import SNAPSHOT_STATISTICS_MODULE
 from common import ConfigurationError
 from common import LOG_LEVELS
 from common import normalize_http_host
 from common import parse_ca_certs
+from common import parse_name_patterns
 
 
 Config = dict[str, Any]
@@ -31,9 +35,17 @@ def always_required(_config: Config) -> bool:
     return True
 
 
-def required_for_snapshot_actions(config: Config) -> bool:
-    """Require a setting when the selected actions operate on snapshots."""
-    return bool(SNAPSHOT_REPOSITORY_ACTIONS.intersection(config["actions"]))
+def required_for_snapshot_modules(config: Config) -> bool:
+    """Require a repository when selected module methods need snapshots."""
+    modules = config["modules"]
+    if SNAPSHOT_STATISTICS_MODULE in modules:
+        return True
+    if DATA_ANALYTICS_MODULE not in modules:
+        return False
+    analytics_methods = modules.get(DATA_ANALYTICS_MODULE)
+    return analytics_methods is None or bool(
+        SNAPSHOT_REPOSITORY_ANALYTICS_METHODS.intersection(analytics_methods or ())
+    )
 
 
 def parse_boolean(value: str | bool) -> bool:
@@ -55,6 +67,114 @@ def parse_repository_names(value: str | Sequence[str]) -> list[str]:
     return [repository_name.strip() for repository_name in values if repository_name.strip()]
 
 
+def parse_configuration_text(value: str) -> str:
+    """Normalize a text setting, including Docker env-file quote characters."""
+    normalized_value = value.strip()
+    if (
+        len(normalized_value) >= 2
+        and normalized_value[0] == normalized_value[-1]
+        and normalized_value[0] in {"'", '"'}
+    ):
+        return normalized_value[1:-1]
+    return normalized_value
+
+
+def parse_backup_assets(value: str | bool) -> str | bool:
+    """Return a backup base directory, or ``False`` when asset backups are disabled."""
+    if isinstance(value, bool):
+        if value:
+            raise ConfigurationError(
+                "BACKUP_ASSETS must contain an existing directory path, not only a boolean."
+            )
+        return False
+
+    normalized_value = parse_configuration_text(value)
+    if not normalized_value or normalized_value.lower() in {"0", "false", "no", "off"}:
+        return False
+    if normalized_value.lower() in {"1", "true", "yes", "on"}:
+        raise ConfigurationError(
+            "BACKUP_ASSETS must contain an existing directory path, not only a boolean."
+        )
+    return normalized_value
+
+
+def parse_ilm_policy(value: str) -> dict[str, Any] | None:
+    """Parse an optional ILM request body from an environment setting."""
+    normalized_value = parse_configuration_text(value)
+    if not normalized_value:
+        return None
+    try:
+        body = json.loads(normalized_value)
+    except json.JSONDecodeError as error:
+        raise ConfigurationError("ILM policy must contain valid JSON.") from error
+    if (
+        not isinstance(body, dict)
+        or not isinstance(body.get("policy"), dict)
+        or not isinstance(body["policy"].get("phases"), dict)
+        or not body["policy"]["phases"]
+    ):
+        raise ConfigurationError("ILM policy must define a non-empty policy.phases object.")
+    return body
+
+
+def parse_modules(value: str | Sequence[str]) -> dict[str, tuple[str, ...] | None]:
+    """Parse ``MODULES`` into ordered module names and optional method selections."""
+    raw_value = value if isinstance(value, str) else ",".join(value)
+    definitions = []
+    current_definition = []
+    bracket_depth = 0
+    for character in raw_value:
+        if character == "[":
+            bracket_depth += 1
+            if bracket_depth > 1:
+                raise ConfigurationError(
+                    "MODULES does not support nested method lists."
+                )
+        elif character == "]":
+            bracket_depth -= 1
+        if bracket_depth < 0:
+            raise ConfigurationError("MODULES contains an unexpected closing bracket.")
+        if character == "," and bracket_depth == 0:
+            definitions.append("".join(current_definition).strip())
+            current_definition = []
+            continue
+        current_definition.append(character)
+    if bracket_depth:
+        raise ConfigurationError("MODULES contains an unclosed method list.")
+    definitions.append("".join(current_definition).strip())
+
+    modules: dict[str, tuple[str, ...] | None] = {}
+    for definition in definitions:
+        if not definition:
+            raise ConfigurationError("MODULES must not contain an empty module definition.")
+        module_name, separator, method_expression = definition.partition("[")
+        module_name = module_name.strip()
+        if not module_name or (separator and not method_expression.endswith("]")):
+            raise ConfigurationError(
+                f"Invalid MODULES definition: {definition!r}."
+            )
+        if module_name not in MODULES:
+            raise ConfigurationError(f"Unsupported module: {module_name}.")
+        if module_name in modules:
+            raise ConfigurationError(f"MODULES defines {module_name!r} more than once.")
+        if not separator:
+            modules[module_name] = None
+            continue
+
+        method_names = tuple(
+            method_name.strip()
+            for method_name in method_expression[:-1].split(",")
+            if method_name.strip()
+        )
+        if not method_names:
+            raise ConfigurationError(
+                f"MODULES method list for {module_name!r} must not be empty."
+            )
+        modules[module_name] = method_names
+
+    return modules
+
+
 @dataclass(frozen=True)
 class ConfigField:
     """Describe one configuration value, its source, and its requiredness rule."""
@@ -64,6 +184,7 @@ class ConfigField:
     flags: tuple[str, ...]
     help_text: str
     default: Any = None
+    legacy_environment_variables: tuple[str, ...] = ()
     required_when: RequiredWhen = never_required
     required_description: str = "it has a default value"
     converter: Callable[[str], Any] | None = None
@@ -71,7 +192,14 @@ class ConfigField:
 
     def get_environment_value(self) -> Any:
         """Return the environment value for this field, falling back to its default."""
-        value = os.getenv(self.environment_variable, self.default)
+        value = os.getenv(self.environment_variable)
+        if value is None:
+            for legacy_environment_variable in self.legacy_environment_variables:
+                value = os.getenv(legacy_environment_variable)
+                if value is not None:
+                    break
+        if value is None:
+            value = self.default
         return self.converter(value) if value is not None and self.converter else value
 
     def add_to(self, parser: argparse.ArgumentParser) -> None:
@@ -99,8 +227,6 @@ class ArgParser:
     SETUP = "setup"
     SETUP_ELASTICSEARCH = "setup_elasticsearch"
     SETUP_KIBANA = "setup_kibana"
-    VALID_ACTIONS = tuple(sorted(VALID_ACTIONS))
-
     RUNTIME_FIELDS = (
         ConfigField(
             key="indices_statistics_index_name",
@@ -124,11 +250,32 @@ class ArgParser:
             default="indices_statistics-backup",
         ),
         ConfigField(
+            key="indices_statistics_log",
+            environment_variable="ELASTIC_STATISTICS_LOG",
+            flags=(),
+            help_text="Optional index used to record statistics command runs.",
+        ),
+        ConfigField(
             key="snapshot_statistics_index_name",
             environment_variable="SNAPSHOT_STATISTICS_INDEX_NAME",
             flags=(),
             help_text="Name of the snapshot statistics index.",
             default="snapshot_statistics",
+        ),
+        *(
+            ConfigField(
+                key=environment_variable.lower(),
+                environment_variable=environment_variable,
+                flags=(),
+                help_text="Optional JSON ILM policy for the statistics write alias.",
+                converter=parse_ilm_policy,
+            )
+            for environment_variable in (
+                "INDICES_STATISTICS_ILM_POLICY",
+                "SNAPSHOT_STATISTICS_ILM_POLICY",
+                "INDICES_STATISTICS_HOURLY_ILM_POLICY",
+                "ELASTIC_STATISTICS_LOG_ILM_POLICY",
+            )
         ),
         ConfigField(
             key="s3_repository_endpoint",
@@ -144,6 +291,46 @@ class ArgParser:
             help_text="Whether hourly statistics should be indexed.",
             default=False,
             converter=parse_boolean,
+        ),
+        ConfigField(
+            key="index_metadata_separator",
+            environment_variable="INDEX_METADATA_SEPARATOR",
+            flags=(),
+            help_text="Separator used to parse regular index metadata.",
+            default="-",
+            converter=parse_configuration_text,
+        ),
+        ConfigField(
+            key="index_metadata_name_prefix",
+            environment_variable="INDEX_METADATA_NAME_PREFIX",
+            flags=(),
+            help_text="Stored field name for the regular-index prefix.",
+            default="prefix",
+            converter=parse_configuration_text,
+        ),
+        ConfigField(
+            key="index_metadata_name_application",
+            environment_variable="INDEX_METADATA_NAME_APPLICATION",
+            flags=(),
+            help_text="Stored field name for the regular-index application.",
+            default="application",
+            converter=parse_configuration_text,
+        ),
+        ConfigField(
+            key="index_metadata_name_ilmseqnum",
+            environment_variable="INDEX_METADATA_NAME_ILMSEQNUM",
+            flags=(),
+            help_text="Stored field name for the ILM sequence number.",
+            default="ilm_seq_num",
+            converter=parse_configuration_text,
+        ),
+        ConfigField(
+            key="index_metadata_name_ilmseqdate",
+            environment_variable="INDEX_METADATA_NAME_ILMSEQDATE",
+            flags=(),
+            help_text="Stored field name for the data-stream ILM sequence date.",
+            default="ilm_seq_date",
+            converter=parse_configuration_text,
         ),
     )
 
@@ -248,27 +435,73 @@ class ArgParser:
 
     INDICES_FIELDS = (
         ConfigField(
-            key="index",
-            environment_variable="INDEX",
-            flags=("-i", "--index"),
-            help_text="Index pattern to process.",
+            key="indices",
+            environment_variable="INDICES",
+            flags=("-i", "--indices", "--index"),
+            help_text="Comma-separated index patterns to process.",
             default="*",
+            legacy_environment_variables=("INDEX",),
+            converter=parse_name_patterns,
         ),
         ConfigField(
-            key="actions",
-            environment_variable="ACTIONS",
-            flags=("-a", "--actions"),
-            help_text="Comma-separated actions to run.",
-            default="is",
+            key="ignored_indices",
+            environment_variable="IGNORED_INDICES",
+            flags=("--ignored-indices",),
+            help_text="Comma-separated index patterns to exclude.",
+            default=(),
+            converter=parse_name_patterns,
+        ),
+        ConfigField(
+            key="snapshots",
+            environment_variable="SNAPSHOTS",
+            flags=("--snapshots",),
+            help_text="Comma-separated snapshot patterns to process.",
+            default="*",
+            converter=parse_name_patterns,
+        ),
+        ConfigField(
+            key="ignored_snapshots",
+            environment_variable="IGNORED_SNAPSHOTS",
+            flags=("--ignored-snapshots",),
+            help_text="Comma-separated snapshot patterns to exclude.",
+            default=(),
+            converter=parse_name_patterns,
+        ),
+        ConfigField(
+            key="modules",
+            environment_variable="MODULES",
+            flags=("-m", "--modules"),
+            help_text="Comma-separated modules with optional method lists.",
+            default="indices_statistics",
+            converter=parse_modules,
         ),
         ConfigField(
             key="s3_repository_name",
             environment_variable="S3_REPOSITORY_NAME",
             flags=("--s3-repository-name",),
             help_text="Comma-separated Elasticsearch snapshot repository names.",
-            required_when=required_for_snapshot_actions,
-            required_description="a snapshot action was selected",
+            required_when=required_for_snapshot_modules,
+            required_description="a selected module method needs snapshots",
             converter=parse_repository_names,
+        ),
+    )
+
+    ASSET_FIELDS = (
+        ConfigField(
+            key="overwrite_assets",
+            environment_variable="OVERWRITE_ASSETS",
+            flags=("--overwrite-assets",),
+            help_text="Replace managed Kibana saved objects that differ from bundled assets.",
+            default=False,
+            converter=parse_boolean,
+        ),
+        ConfigField(
+            key="backup_assets",
+            environment_variable="BACKUP_ASSETS",
+            flags=("--backup-assets",),
+            help_text="Existing directory in which to save managed Kibana assets before setup.",
+            default=False,
+            converter=parse_backup_assets,
         ),
     )
 
@@ -314,8 +547,9 @@ class ArgParser:
             if not field.flags:
                 config[field.key] = field.get_environment_value()
 
-        if self.profile == self.INDICES_STATISTICS:
-            config["actions"] = self._parse_actions(config["actions"])
+        self._validate_index_metadata_settings(config)
+        self._validate_collection_patterns(config)
+
         self._apply_statistics_storage_defaults(config)
         self._resolve_ca_cert_paths(config)
         self._validate_required_fields(config, fields)
@@ -338,7 +572,7 @@ class ArgParser:
         elif self.profile == self.SETUP_ELASTICSEARCH:
             profile_fields = self.SETUP_FIELDS
         else:
-            profile_fields = self.SETUP_FIELDS + self.KIBANA_FIELDS
+            profile_fields = self.SETUP_FIELDS + self.KIBANA_FIELDS + self.ASSET_FIELDS
         return (
             self.RUNTIME_FIELDS
             + self.COMMON_FIELDS
@@ -374,19 +608,53 @@ class ArgParser:
             for ca_cert in config["ca_certs"]
         )
 
-    def _parse_actions(self, value: str | Sequence[str]) -> list[str]:
-        """Normalize and validate the comma-separated index-statistics actions."""
-        values = value if not isinstance(value, str) else value.split(",")
-        actions = [action.strip() for action in values if action.strip()]
-        if not actions:
-            raise ConfigurationError("ACTIONS must select at least one action.")
-
-        invalid_actions = sorted(set(actions).difference(self.VALID_ACTIONS))
-        if invalid_actions:
+    @staticmethod
+    def _validate_index_metadata_settings(config: Config) -> None:
+        """Validate field names used for index and data-stream metadata."""
+        if not config["index_metadata_separator"]:
             raise ConfigurationError(
-                "Unsupported actions: " + ", ".join(invalid_actions) + "."
+                "INDEX_METADATA_SEPARATOR must not be empty."
             )
-        return actions
+
+        configuration_keys = (
+            "index_metadata_name_prefix",
+            "index_metadata_name_application",
+            "index_metadata_name_ilmseqnum",
+            "index_metadata_name_ilmseqdate",
+        )
+        field_names = []
+        for key in configuration_keys:
+            field_name = str(config[key]).strip()
+            if not field_name:
+                environment_variable = next(
+                    field.environment_variable
+                    for field in ArgParser.RUNTIME_FIELDS
+                    if field.key == key
+                )
+                raise ConfigurationError(
+                    f"{environment_variable} must contain a field name."
+                )
+            config[key] = field_name
+            field_names.append(field_name)
+
+        if len(field_names) != len(set(field_names)):
+            raise ConfigurationError(
+                "INDEX_METADATA_NAME_PREFIX, INDEX_METADATA_NAME_APPLICATION, and "
+                "INDEX_METADATA_NAME_ILMSEQNUM, and INDEX_METADATA_NAME_ILMSEQDATE "
+                "must use distinct field names."
+            )
+
+    @staticmethod
+    def _validate_collection_patterns(config: Config) -> None:
+        """Ensure configured index and snapshot selectors are not empty."""
+        for key, environment_variable in (
+            ("indices", "INDICES"),
+            ("snapshots", "SNAPSHOTS"),
+        ):
+            if key in config and not config[key]:
+                raise ConfigurationError(
+                    f"{environment_variable} must select at least one pattern."
+                )
 
     @staticmethod
     def _validate_required_fields(config: Config, fields: Sequence[ConfigField]) -> None:

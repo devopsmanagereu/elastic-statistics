@@ -1,4 +1,42 @@
 # elastic statistics
+Tool for gathering information and statistics about elasticsearch indices and snapshots
+
+Statistics, hourly documents, and run logs are written through Elasticsearch's
+[Bulk API](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-bulk).
+Each collection run first prepares `bulk/bulk-YYYYMMDDHHMMSS-xyz/bulk-001.ndjson`,
+`bulk-002.ndjson`, etc. relative to the working directory, with at most 1000
+operations per file (an action line and a payload line count as one operation).
+Only after all records have been processed are the files submitted in order.
+New statistics use `index`; existing statistics use `update` against their
+original physical index, including after rollover. These updates replace the
+complete source with a script so obsolete fields are removed as before. Hourly
+documents use `index` with stable IDs. The final run log uses a separate batch.
+
+Every response is saved as `bulk-001-result.json`, etc. and checked for request
+and individual operation errors. Failed batches are logged and retained; other
+batches are still submitted, and the command then reports failure. `LOG_LEVEL=DEBUG`
+keeps all request and result files. `INFO` and higher levels delete only
+successful request/result pairs. Collection failures preserve prepared files
+without submitting them. Each run gets its own directory so retained files are
+never overwritten or automatically resubmitted.
+
+The local e2e environment uses MinIO AIStor. Place a valid license in
+`tests/e2e_tests/minio.license` before running
+`uv run python tests/run_all_tests.py`. The license is mounted read-only and
+ignored by Git. The AIStor image also supplies `mc` for bucket initialization.
+The e2e `.env` enables ILM for the primary, hourly, snapshot, and run-log
+destinations. Setup creates their `-000001` write indices with zero replicas;
+the e2e suite also verifies these settings after rollover.
+Each executed E2E test writes its own document to `ELASTIC_STATISTICS_LOG`,
+including when run individually. The `module` is `e2e:<pytest-node-id>`, including
+parameter values. Documents contain `started`, `ended`, `version`, and `result`:
+`ok` for a passed test, `error` for a setup, assertion, or teardown failure, and
+`warning` for a skipped or xfail/xpass test. `result_detail` contains the failure
+or skip reason. Filter the log by `module: e2e*` to inspect test executions;
+the existing `setup` record remains separate.
+The local `.created_resources.json` registry records the Elasticsearch cluster
+UUID. A new cluster invalidates old prerequisite references automatically;
+standalone scenarios keep sharing the registry within the same cluster.
 
 ## Running on localhost
 ```bash
@@ -28,6 +66,7 @@ endpoints can also be run independently:
 ```bash
 uv run python src/setup.py setup_elasticsearch
 uv run python src/setup.py setup_kibana
+uv run python src/setup.py delete_all_assets
 ```
 
 `setup_elasticsearch` does not create S3 snapshot repositories; those are
@@ -37,18 +76,116 @@ managed by the Elasticsearch administrator. The full setup and
 
 Kibana setup creates a data view for `INDICES_STATISTICS_INDEX_NAME` and
 imports the Top 10 aliases dashboard from
-[`assets/top_aliases_dashboard.ndjson`](assets/top_aliases_dashboard.ndjson).
+[`assets/dashboard/top_aliases_dashboard.ndjson`](assets/dashboard/top_aliases_dashboard.ndjson).
 When `LOG_HOURLY=true`, it also creates the hourly data view and imports
-[`assets/hourly_index_documents_dashboard.ndjson`](assets/hourly_index_documents_dashboard.ndjson).
+[`assets/dashboard/hourly_index_documents_dashboard.ndjson`](assets/dashboard/hourly_index_documents_dashboard.ndjson).
 The hourly dashboard displays both hourly document volume and
 `avg_log_size_in_mb`: the primary index size divided by the index timestamp
 range in hours.
 
+Kibana setup preserves an existing, different saved object by default. Set
+`OVERWRITE_ASSETS=true` to replace the bundled saved objects. Set
+`BACKUP_ASSETS` to an existing directory to export managed saved objects and
+data-view definitions before setup; the export is written to
+`YYYYMMDDHHMMSS_backup_before_version_<application-version>`. Run
+`delete_all_assets` to remove all application-managed Kibana saved objects, data
+views, and Elasticsearch statistics indices (including `ELASTIC_STATISTICS_LOG`).
+This destructive endpoint never writes a final run-log document, and, when
+configured, backs up Kibana assets before removal.
+Additional NDJSON archives added to `assets/search` and `assets/visualization`
+are installed before dashboards and participate in the same overwrite, backup,
+and deletion rules.
+
+Elasticsearch mappings are versioned JSON assets in `assets/index`. Setup reads
+these assets when creating or validating the primary, hourly, snapshot, and
+optional run-log indices.
+
+To enable ILM rollover, configure any of these variables with a JSON request body
+containing `policy.phases`:
+
+- `INDICES_STATISTICS_ILM_POLICY`
+- `SNAPSHOT_STATISTICS_ILM_POLICY`
+- `INDICES_STATISTICS_HOURLY_ILM_POLICY`
+- `ELASTIC_STATISTICS_LOG_ILM_POLICY`
+
+For example:
+
+```dotenv
+INDICES_STATISTICS_ILM_POLICY={"policy":{"phases":{"hot":{"min_age":"0ms","actions":{"rollover":{"max_age":"3m","max_primary_shard_size":"1mb"}}},"delete":{"min_age":"10m","actions":{"delete":{"delete_searchable_snapshot":true}}}}}}
+```
+
+With a policy configured, the corresponding index name becomes the write alias.
+For example, `INDICES_STATISTICS_INDEX_NAME=indices_statistics` creates
+`indices_statistics-000001` with alias `indices_statistics` and
+`is_write_index=true`. Setup creates or updates `indices_statistics-policy` and
+`indices_statistics-template`; the template carries the mappings and lifecycle
+settings to subsequent rollover indices. Collection and Kibana keep using the
+configured alias. Re-running setup preserves the current write index after
+rollover. Hourly storage still requires `LOG_HOURLY=true`, and run-log storage
+requires `ELASTIC_STATISTICS_LOG`.
+
+An unset or empty policy retains the plain-index setup for statistics indices.
+Run-log storage requires `ELASTIC_STATISTICS_LOG_ILM_POLICY` when
+`ELASTIC_STATISTICS_LOG` is set. Setup creates the policy from that JSON body and
+assigns it to `<ELASTIC_STATISTICS_LOG>-000001`, with the alias
+`<ELASTIC_STATISTICS_LOG>` and `is_write_index=true`.
+With `ELASTIC_STATISTICS_LOG=elastic_statistics_log`, the first index is
+`elastic_statistics_log-000001` and the write alias is `elastic_statistics_log`.
+If a plain index already
+occupies the requested alias name, setup reports a conflict; migrate that index
+or choose a new name before enabling ILM.
+Setup initializes run-log storage before other statistics indices.
+Finalization skips logging until the alias exists and submits each log
+write with `require_alias=true`, so a failed setup cannot auto-create a plain log
+index that would block the next setup.
+The delete phase's `10m` is measured
+from rollover, and ILM runs asynchronously, so these thresholds are not exact
+execution times.
+
+For a data-stream backing index, both the primary and hourly statistics
+documents include the ECS `data_stream` object with `type`, `dataset`, and
+`namespace` fields.
+
+Primary index and snapshot documents keep `last_seen`, the most recent time the
+object was found in the source cluster. Their `last_update` is refreshed at the
+same time. If an object disappears in a later run, its state becomes `deleted`
+while both timestamps preserve its last observed values.
+
+When `ELASTIC_STATISTICS_LOG` is configured, every setup, index, snapshot, and
+data analytics run also stores its application `version`. Before collection and
+analytics runs, the application compares the current version with the last
+successful run and applies all missing, ordered migration functions from
+[`upgrades.py`](src/upgrades.py). A failed run is not used as an upgrade
+baseline, so its upgrades are retried safely on the next run.
+
+Both the primary and hourly statistics documents contain index metadata. For a
+regular index, the first segment is the prefix, the last is the ILM sequence
+number, and everything between them is the application. For example,
+`logs-checkout-production-000001` becomes `prefix=logs`,
+`application=checkout-production`, and `ilm_seq_num=000001`. For a data stream,
+the ECS data-stream name supplies `type`, `dataset`, and `namespace`. Its backing
+index additionally supplies `ilm_seq_date` and `ilm_seq_num`; for example,
+`.ds-metrics-system.uptime-default-2026.09.18-000002` stores
+`ilm_seq_date=2026.09.18` and `ilm_seq_num=000002`.
+Both mappings also expose a `keyword` runtime field `application`: it uses a
+nonempty stored `application` (or the configured application metadata field),
+then falls back to `data_stream.dataset` and finally the stored `dataset`.
+If neither application nor dataset is nonempty, it returns `undefined`.
+Collection also stores `undefined` and logs a warning naming the affected index
+when neither value can be derived from its metadata.
+The value is computed when querying and does not modify `_source`. Running
+setup adds or updates this runtime field in existing statistics indices without
+reindexing.
+
 Settings can be supplied in a `.env` file or on the command line; command-line
-options take precedence. `INDEX` defaults to `*` and `ACTIONS` defaults to `is`.
-Elasticsearch credentials are always required. `S3_REPOSITORY_NAME` is required
-only for snapshot actions (`ss`, `ps`, or `rsid`); an `is`-only run does not need
-S3 settings. Specify multiple repositories as a comma-separated list.
+options take precedence. `INDICES` and `SNAPSHOTS` default to `*`; the optional
+`IGNORED_INDICES` and `IGNORED_SNAPSHOTS` default to empty and accept
+comma-separated wildcard patterns to exclude. `MODULES` defaults to
+`indices_statistics`. A module without brackets runs its default method. A
+module with brackets runs only the listed methods, for example
+`data_analytics[ps]`. Elasticsearch credentials are always required.
+`S3_REPOSITORY_NAME` is required only when a selected module method needs
+snapshots. Specify multiple repositories as a comma-separated list.
 
 ```bash
 # Equivalent .env settings
@@ -67,8 +204,20 @@ INDICES_STATISTICS_KIBANA_PORT=5601
 # Comma-separated PEM files. Relative paths are resolved from the .env file.
 CA_CERTS=certificates/cluster-ca.pem,certificates/kibana-ca.pem
 LOG_LEVEL=INFO
-INDEX=logs-*
-ACTIONS=is,rsid
+# Optional index for one result document per indices, snapshots, or analytics run.
+ELASTIC_STATISTICS_LOG=elastic_statistics_log
+ELASTIC_STATISTICS_LOG_ILM_POLICY={"policy":{"phases":{"hot":{"min_age":"0ms","actions":{"rollover":{"max_age":"3m","max_primary_shard_size":"1mb"}}},"delete":{"min_age":"10m","actions":{"delete":{"delete_searchable_snapshot":true}}}}}}
+LOG_HOURLY=true
+INDEX_METADATA_SEPARATOR=-
+INDEX_METADATA_NAME_PREFIX=prefix
+INDEX_METADATA_NAME_APPLICATION=application
+INDEX_METADATA_NAME_ILMSEQNUM=ilm_seq_num
+INDEX_METADATA_NAME_ILMSEQDATE=ilm_seq_date
+INDICES=logs-*
+IGNORED_INDICES=logs-debug-*
+SNAPSHOTS=production-*
+IGNORED_SNAPSHOTS=production-test-*
+MODULES=indices_statistics,data_analytics[ps]
 S3_REPOSITORY_NAME=data,archive1,archive2,archive3
 S3_REPOSITORY_USERNAME=minio-access-key
 S3_REPOSITORY_PASSWORD=minio-secret-key
@@ -81,7 +230,7 @@ uv run python indices_statistics.py --host https://localhost --port 9200 \
   --statistics-port 9243 \
   --statistics-username statistics-writer \
   --statistics-password statistics-writer-password \
-  --index 'logs-*' --actions is,rsid \
+  --indices 'logs-*' --modules 'indices_statistics,data_analytics[ps]' \
   --s3-repository-name repository-name
 ```
 

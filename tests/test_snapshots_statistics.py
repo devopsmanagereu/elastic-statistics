@@ -1,9 +1,14 @@
 """Unit tests for the snapshot-statistics entry-point guards."""
 
+from datetime import UTC, datetime
+
 import pytest
+
+from bulk_test_support import BulkRecordingClient, decode_bulk, isolated_bulk_directory
 
 from common import STATISTICS_CLIENT_CONFIG_KEY
 from snapshots_statistics import collect_snapshot_statistics
+from snapshots_statistics import mark_missing_snapshots_as_deleted
 from snapshots_statistics import run_snapshot_statistics
 
 
@@ -26,7 +31,7 @@ class ElasticsearchClientWithMissingIndex:
         return {"cluster_uuid": "cluster-uuid"}
 
 
-class ElasticsearchClientWithSnapshotResponse:
+class ElasticsearchClientWithSnapshotResponse(BulkRecordingClient):
     """Record snapshot-statistics documents produced from a snapshot response."""
 
     def __init__(self):
@@ -39,10 +44,14 @@ class ElasticsearchClientWithSnapshotResponse:
         """Return the configured repository metadata."""
         return {name: {"type": "fs"}}
 
-    def get(self, *, repository: str, snapshot: str) -> dict:
+    def get(self, *, repository: str, snapshot: str, index_details: bool) -> dict:
         """Return all snapshots in one repository and record the selector."""
         self.snapshot_requests.append(
-            {"repository": repository, "snapshot": snapshot}
+            {
+                "repository": repository,
+                "snapshot": snapshot,
+                "index_details": index_details,
+            }
         )
         return {
             "snapshots": [
@@ -54,6 +63,18 @@ class ElasticsearchClientWithSnapshotResponse:
                     "duration_in_millis": 60_000,
                     "state": "SUCCESS",
                     "indices": ["logs-000001", "logs-000002"],
+                    "index_details": {
+                        "logs-000001": {
+                            "shard_count": 1,
+                            "size_in_bytes": 5969,
+                            "max_segments_per_shard": 1,
+                        },
+                        "logs-000002": {
+                            "shard_count": 1,
+                            "size_in_bytes": 6024,
+                            "max_segments_per_shard": 1,
+                        },
+                    },
                     "shards": {"total": 2, "successful": 2, "failed": 0},
                 }
             ]
@@ -81,10 +102,13 @@ def test_snapshot_runner_stops_when_the_statistics_index_is_missing(caplog):
 
 @pytest.mark.unit
 def test_snapshot_runner_loads_the_cluster_uuid_into_the_config_map():
-    """Verify snapshot processing obtains the cluster UUID before handling actions."""
+    """Verify snapshot processing obtains the cluster UUID before handling methods."""
     # setup (init)
     client = ElasticsearchClientWithMissingIndex(index_exists=True)
-    config = {"snapshot_statistics_index_name": "snapshot_statistics", "actions": []}
+    config = {
+        "snapshot_statistics_index_name": "snapshot_statistics",
+        "modules": {"snapshot_statistics": ()},
+    }
 
     # run
     run_snapshot_statistics(client, config)
@@ -117,10 +141,218 @@ def test_collect_snapshot_statistics_reads_all_snapshots_from_all_repositories()
         "cluster-uuid#archive#archive-snapshot",
     }
     assert source_client.snapshot_requests == [
-        {"repository": "repository", "snapshot": "_all"},
-        {"repository": "archive", "snapshot": "_all"},
+        {"repository": "repository", "snapshot": "_all", "index_details": True},
+        {"repository": "archive", "snapshot": "_all", "index_details": True},
     ]
     for request in statistics_client.requests:
         assert request["index"] == "snapshot-statistics"
         assert request["document"]["cluster_uuid"] == "cluster-uuid"
         assert request["document"]["indices"] == ["logs-000001", "logs-000002"]
+        assert request["document"]["total_size_in_bytes"] == 11993
+        assert request["document"]["index_details"]["logs-000002"] == {
+            "shard_count": 1,
+            "size_in_bytes": 6024,
+            "max_segments_per_shard": 1,
+        }
+
+
+@pytest.mark.unit
+def test_collect_snapshot_statistics_respects_snapshot_filters():
+    """Verify ignored snapshots are not written or considered observed."""
+    source_client = ElasticsearchClientWithSnapshotResponse()
+    statistics_client = ElasticsearchClientWithSnapshotResponse()
+    config = {
+        "cluster_uuid": "cluster-uuid",
+        "s3_repository_name": ["repository", "archive"],
+        "snapshot_statistics_index_name": "snapshot-statistics",
+        "snapshots": ("*",),
+        "ignored_snapshots": ("archive-*",),
+        STATISTICS_CLIENT_CONFIG_KEY: statistics_client,
+    }
+
+    observed = collect_snapshot_statistics(source_client, config)
+
+    assert [statistics.snapshot_name for statistics in observed] == [
+        "repository-snapshot"
+    ]
+    assert [request["id"] for request in statistics_client.requests] == [
+        "cluster-uuid#repository#repository-snapshot"
+    ]
+
+
+@pytest.mark.unit
+def test_collect_snapshot_statistics_sets_last_seen_for_the_whole_bulk_request():
+    """Verify snapshot observations are stored together through bulk indexing."""
+    class BulkStatisticsClient:
+        """Capture a snapshot bulk request and report success for every item."""
+
+        def __init__(self):
+            """Initialize without recorded bulk operations."""
+            self.operations = []
+
+        def bulk(self, *, operations):
+            """Record operations and return one success response per document."""
+            operations = decode_bulk(operations)
+            self.operations = operations
+            return {
+                "errors": False,
+                "items": [
+                    {"index": {"status": 201}}
+                    for _ in operations[::2]
+                ],
+            }
+
+    source_client = ElasticsearchClientWithSnapshotResponse()
+    statistics_client = BulkStatisticsClient()
+    config = {
+        "cluster_uuid": "cluster-uuid",
+        "s3_repository_name": ["repository", "archive"],
+        "snapshot_statistics_index_name": "snapshot-statistics",
+    }
+
+    observed = collect_snapshot_statistics(
+        source_client,
+        config,
+        statistics_client,
+    )
+
+    assert len(observed) == 2
+    assert all(statistics.last_seen is not None for statistics in observed)
+    assert all(
+        statistics.last_update == statistics.last_seen for statistics in observed
+    )
+    assert len(statistics_client.operations) == 4
+    assert statistics_client.operations[0]["index"]["_index"] == "snapshot-statistics"
+
+
+@pytest.mark.unit
+def test_mark_missing_snapshots_as_deleted_preserves_last_observed_timestamps():
+    """Verify missing snapshots become deleted without changing their seen time."""
+    last_seen = datetime(2026, 1, 2, tzinfo=UTC)
+    last_update = datetime(2026, 1, 3, tzinfo=UTC)
+
+    class BulkStatisticsClient:
+        """Capture the bulk write used to mark a snapshot as deleted."""
+
+        def bulk(self, *, operations):
+            """Store operations and report a successful deletion-state update."""
+            operations = decode_bulk(operations)
+            self.operations = operations
+            return {"errors": False, "items": [{"index": {"status": 200}}]}
+
+    client = BulkStatisticsClient()
+    mark_missing_snapshots_as_deleted(
+        client,
+        [
+            {
+                "_index": "snapshot-statistics",
+                "_source": {
+                    "@timestamp": "2026-01-01T00:00:00+00:00",
+                    "cluster_uuid": "cluster-uuid",
+                    "snapshot_name": "daily",
+                    "snapshot_uuid": "snapshot-uuid",
+                    "repository_name": "repository",
+                    "repository_type": "fs",
+                    "repository_priority": 1,
+                    "last_seen": last_seen,
+                    "last_update": last_update,
+                    "state": "active",
+                },
+            }
+        ],
+        [],
+    )
+
+    document = client.operations[1]["script"]["params"]["document"]
+    assert document["state"] == "deleted"
+    assert document["last_seen"] == "2026-01-02T00:00:00Z"
+    assert document["last_update"] == "2026-01-03T00:00:00Z"
+
+
+@pytest.mark.unit
+def test_mark_missing_snapshots_does_not_delete_an_ignored_snapshot():
+    """Verify ignored stored snapshots remain untouched when absent from a run."""
+    class BulkStatisticsClient:
+        """Reject writes because the ignored snapshot must stay unchanged."""
+
+        def bulk(self, **_kwargs):
+            """Fail if the ignored snapshot is marked deleted."""
+            pytest.fail("An ignored snapshot must not be marked deleted.")
+
+    mark_missing_snapshots_as_deleted(
+        BulkStatisticsClient(),
+        [
+            {
+                "_index": "snapshot-statistics",
+                "_source": {
+                    "@timestamp": "2026-01-01T00:00:00+00:00",
+                    "cluster_uuid": "cluster-uuid",
+                    "snapshot_name": "logs-2026.10.06",
+                    "snapshot_uuid": "snapshot-uuid",
+                    "repository_name": "repository",
+                    "repository_type": "fs",
+                    "repository_priority": 1,
+                    "state": "active",
+                },
+            }
+        ],
+        [],
+        {"snapshots": ("*",), "ignored_snapshots": ("logs-*",)},
+    )
+
+
+@pytest.mark.unit
+def test_runner_stages_new_existing_and_deleted_snapshots_before_bulk(monkeypatch):
+    """Keep existing physical indices and submit only after all repositories are read."""
+    source = ElasticsearchClientWithSnapshotResponse()
+    source.info = lambda: {"cluster_uuid": "cluster-uuid"}
+    config = {
+        "s3_repository_name": ["repository", "archive"],
+        "snapshot_statistics_index_name": "snapshot-statistics",
+        "modules": {"snapshot_statistics": ("ss",)},
+        "log_level": "DEBUG",
+    }
+    base = {
+        "@timestamp": "2026-01-01T00:00:00Z",
+        "cluster_uuid": "cluster-uuid",
+        "repository_name": "repository",
+        "repository_type": "fs",
+        "repository_priority": 1,
+        "snapshot_uuid": "snapshot-uuid",
+        "state": "active",
+    }
+    existing = [
+        {"_index": "snapshot-statistics-000001", "_source": {**base, "snapshot_name": name}}
+        for name in ("repository-snapshot", "missing-snapshot")
+    ]
+    requests = []
+
+    class Storage:
+        def __init__(self):
+            self.indices = self
+
+        def exists(self, **kwargs):
+            return True
+
+        def bulk(self, *, operations):
+            assert len(source.snapshot_requests) == 2
+            lines = decode_bulk(operations)
+            requests.append(lines)
+            assert lines[-1]["script"]["params"]["document"]["state"] == "deleted"
+            return {
+                "errors": False,
+                "items": [{next(iter(item)): {"status": 200}} for item in lines[::2]],
+            }
+
+    storage = Storage()
+    config[STATISTICS_CLIENT_CONFIG_KEY] = storage
+    monkeypatch.setattr("snapshots_statistics.load_with_scroll", lambda *args: existing)
+
+    run_snapshot_statistics(source, config)
+
+    assert len(requests) == 1
+    assert requests[0][::2] == [
+        {"update": {"_index": "snapshot-statistics-000001", "_id": "cluster-uuid#repository#repository-snapshot"}},
+        {"index": {"_index": "snapshot-statistics", "_id": "cluster-uuid#archive#archive-snapshot"}},
+        {"update": {"_index": "snapshot-statistics-000001", "_id": "cluster-uuid#repository#missing-snapshot"}},
+    ]

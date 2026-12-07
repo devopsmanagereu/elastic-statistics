@@ -44,7 +44,7 @@ def test_snapshot_statistics_after_rollover(es_client):
     require_resources(es_client, ROLLOVER_TEST_NAME)
     configured_repositories = get_e2e_config(
         ArgParser.INDICES_STATISTICS,
-        ["--actions", "ss"],
+        ["--modules", "snapshot_statistics"],
     )
     repository_name = configured_repositories["s3_repository_name"][0]
     snapshot_config = configured_repositories

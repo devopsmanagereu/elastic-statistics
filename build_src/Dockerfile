@@ -18,11 +18,11 @@ COPY pyproject.toml uv.lock ./
 RUN uv sync --frozen --no-default-groups --no-install-project
 
 # The application has no need for root privileges at runtime.
-RUN groupadd --system app && useradd --system --gid app --home-dir /app app
+RUN groupadd --system app && useradd --system --gid app --home-dir /app app \
+    && mkdir /app/bulk && chown app:app /app/bulk
 COPY --chown=app:app src/ ./src/
 COPY --chown=app:app assets/ ./assets/
-COPY --chown=app:app build_src/docker_entrypoint.py ./build_src/docker_entrypoint.py
 
 USER app
 
-ENTRYPOINT ["python", "/app/build_src/docker_entrypoint.py"]
+ENTRYPOINT ["python", "/app/src/entrypoint.py"]

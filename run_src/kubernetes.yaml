@@ -18,8 +18,11 @@ data:
   # INDICES_STATISTICS_KIBANA_HOST: https://kibana.statistics.example.internal
   # INDICES_STATISTICS_KIBANA_PORT: "5601"
   ES_PORT: "9200"
-  ACTIONS: is,ss,nolc
-  INDEX: "*"
+  MODULES: indices_statistics,snapshot_statistics,data_analytics[ps]
+  INDICES: "*"
+  IGNORED_INDICES: ""
+  SNAPSHOTS: "*"
+  IGNORED_SNAPSHOTS: ""
   LOG_LEVEL: INFO
   LOG_HOURLY: "false"
   S3_REPOSITORY_ENDPOINT: http://minio.default.svc.cluster.local:9000
@@ -52,7 +55,7 @@ spec:
                 - secretRef:
                     name: elastic-statistics-secrets
           containers:
-            # The image dispatches ACTIONS in this order: is, ss, then analytics.
+            # The image dispatches MODULES in index, snapshot, then analytics order.
             - name: statistics
               image: devopsmanagereu/elastic-statistics:latest
               imagePullPolicy: Always

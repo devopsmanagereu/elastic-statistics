@@ -3,10 +3,13 @@
 from collections.abc import Callable, Mapping, Sequence
 from base64 import b64encode
 from dataclasses import dataclass
+from datetime import UTC, datetime
+from fnmatch import fnmatchcase
 import json
 import logging
 from pathlib import Path
 import ssl
+import tomllib
 import traceback
 from typing import Any
 from urllib.parse import urlsplit
@@ -19,8 +22,12 @@ import elasticsearch9
 from elasticsearch9 import exceptions
 from elasticsearch9.helpers import scan
 
+from bulk_writer import bulk_write_session, queue_document
 from BaseStatistics import BaseStatistics
 from IndexStatistics import IndexStatistics
+from RunLog import RunLog
+from upgrades import get_upgrade_scripts
+from upgrades import version_key
 
 Config = Mapping[str, Any]
 RunMethod = Callable[[elasticsearch9.Elasticsearch, Config], None]
@@ -32,6 +39,28 @@ LOG_LEVELS = {
     "INFO": logging.INFO,
     "DEBUG": logging.DEBUG,
 }
+PROJECT_FILE = Path(__file__).resolve().parent.parent / "pyproject.toml"
+
+
+def parse_name_patterns(value: str | Sequence[str] | None) -> tuple[str, ...]:
+    """Return non-empty comma-separated wildcard patterns as an ordered tuple."""
+    if value is None:
+        return ()
+    values = value.split(",") if isinstance(value, str) else value
+    return tuple(pattern.strip() for pattern in values if pattern.strip())
+
+
+def is_name_selected(
+    name: str,
+    included_patterns: str | Sequence[str] | None = ("*",),
+    ignored_patterns: str | Sequence[str] | None = (),
+) -> bool:
+    """Return whether a name matches an included pattern and no ignored pattern."""
+    included = parse_name_patterns(included_patterns)
+    ignored = parse_name_patterns(ignored_patterns)
+    return bool(included) and any(
+        fnmatchcase(name, pattern) for pattern in included
+    ) and not any(fnmatchcase(name, pattern) for pattern in ignored)
 
 
 @dataclass(frozen=True)
@@ -127,8 +156,14 @@ class KibanaClient:
                 f"Kibana request {method} {path} returned invalid JSON."
             ) from error
 
-    def import_saved_objects(self, asset_name: str, asset_contents: bytes) -> dict[str, Any]:
-        """Import one NDJSON saved-object archive and overwrite matching objects."""
+    def import_saved_objects(
+        self,
+        asset_name: str,
+        asset_contents: bytes,
+        *,
+        overwrite: bool = False,
+    ) -> dict[str, Any]:
+        """Import one NDJSON saved-object archive, optionally replacing its objects."""
         boundary = "----elastic-statistics-dashboard-import"
         payload = b"".join(
             (
@@ -145,7 +180,7 @@ class KibanaClient:
         )
         response_body = self._request(
             "POST",
-            "/api/saved_objects/_import?overwrite=true",
+            f"/api/saved_objects/_import?overwrite={str(overwrite).lower()}",
             payload,
             content_type=f"multipart/form-data; boundary={boundary}",
         )
@@ -161,6 +196,18 @@ class KibanaClient:
                 f"{json.dumps(response.get('errors', response), sort_keys=True)}"
             )
         return response
+
+    def export_saved_objects(self, objects: Sequence[Mapping[str, str]]) -> bytes:
+        """Export the requested saved objects as an NDJSON archive for a backup."""
+        payload = json.dumps(
+            {"objects": list(objects), "includeReferencesDeep": True}
+        ).encode("utf-8")
+        return self._request(
+            "POST",
+            "/api/saved_objects/_export",
+            payload,
+            content_type="application/json",
+        )
 
     def _request(
         self,
@@ -400,11 +447,124 @@ def get_log_level(config: Config) -> int:
 
 def index_document(es_client, target_index, statistics: BaseStatistics, doc_id=None):
     """Index any shared statistics model as an Elasticsearch document."""
-    es_client.index(
-        index=target_index,
-        document=statistics.to_document(),
-        id=doc_id or statistics.document_id,
+    queue_document(
+        es_client, target_index, statistics.to_document(), doc_id or statistics.document_id
     )
+
+
+def bulk_index_documents(
+    es_client, documents: Sequence[tuple[str, BaseStatistics]], *, operation="index"
+) -> None:
+    """Stage statistics writes, preserving each document's physical target index."""
+    with bulk_write_session(es_client):
+        for target_index, statistics in documents:
+            queue_document(
+                es_client, target_index, statistics.to_document(), statistics.document_id,
+                operation=operation,
+                replace=operation == "update",
+            )
+
+
+def update_last_seen_and_bulk_index(
+    es_client, documents: Sequence[tuple[str, BaseStatistics]], *, operation="index"
+) -> None:
+    """Set ``last_seen`` and ``last_update`` for observed objects and bulk index them."""
+    observed_at = datetime.now(UTC)
+    documents = tuple(documents)
+    for _target_index, statistics in documents:
+        statistics.last_seen = observed_at
+        statistics.last_update = observed_at
+    bulk_index_documents(es_client, documents, operation=operation)
+
+
+def index_run_log(es_client, target_index: str, run_log: RunLog, config=None) -> None:
+    """Write one optional run-status document to its configured log index."""
+    if not es_client.indices.exists_alias(name=target_index):
+        logging.getLogger(__name__).warning(
+            "Skipping run log: write alias %s is not initialized. "
+            "Run setup with an available alias name; an existing index must be "
+            "migrated or a different log name configured.",
+            target_index,
+        )
+        return
+    with bulk_write_session(es_client, config):
+        queue_document(
+            es_client, target_index, run_log.to_document(), require_alias=True
+        )
+
+
+def get_application_version() -> str:
+    """Read the application version declared in the project metadata."""
+    try:
+        with PROJECT_FILE.open("rb") as project_file:
+            project_metadata = tomllib.load(project_file)
+        return str(project_metadata["project"]["version"])
+    except (OSError, KeyError, tomllib.TOMLDecodeError) as error:
+        raise ConfigurationError(
+            f"Cannot read the application version from {PROJECT_FILE}."
+        ) from error
+
+
+def get_last_successful_run_version(es_client, log_index: str) -> str | None:
+    """Return the version of the most recent non-error run, or a legacy baseline."""
+    if not es_client.indices.exists(index=log_index):
+        return None
+    response = es_client.search(
+        index=log_index,
+        size=1,
+        query={
+            "bool": {
+                "filter": [
+                    {"terms": {"result": ["ok", "warning"]}},
+                ]
+            }
+        },
+        sort=[{"ended": {"order": "desc"}}],
+    )
+    hits = response.get("hits", {}).get("hits", [])
+    if not hits:
+        return None
+    version = hits[0].get("_source", {}).get("version")
+    # Run logs created before versioning identify a pre-upgrade baseline.
+    return str(version) if version else "0.0.0"
+
+
+def run_pending_upgrades(es_client, config: Config) -> None:
+    """Apply every upgrade after the last successful run up to this version."""
+    log_index = config.get("indices_statistics_log")
+    if not log_index:
+        return
+
+    current_version = get_application_version()
+    previous_version = get_last_successful_run_version(es_client, str(log_index))
+    if previous_version is None:
+        LOGGER = logging.getLogger(__name__)
+        LOGGER.info("No previous successful run was found; no upgrades are needed.")
+        return
+
+    previous_key = version_key(previous_version)
+    current_key = version_key(current_version)
+    if previous_key >= current_key:
+        if previous_key > current_key:
+            logging.getLogger(__name__).warning(
+                "The last successful run used newer version %s than this application %s; "
+                "upgrades are skipped.",
+                previous_version,
+                current_version,
+            )
+        return
+
+    for upgrade_version, upgrade_script in sorted(
+        get_upgrade_scripts(), key=lambda item: version_key(item[0])
+    ):
+        upgrade_key = version_key(upgrade_version)
+        if previous_key < upgrade_key <= current_key:
+            logging.getLogger(__name__).info(
+                "Running upgrade %s: %s",
+                upgrade_version,
+                upgrade_script.__name__,
+            )
+            upgrade_script(es_client, config)
 
 
 def ensure_index_exists(es_client, index_name: str) -> bool:
@@ -438,23 +598,52 @@ def write_to_file(filename, text):
     f.close()
 
 
-def load_with_scroll(es_client, config):
-    """Return this cluster's statistics documents by scanning the statistics index."""
+def load_with_scroll(es_client, config, index_name: str | None = None):
+    """Return this cluster's documents by scanning a statistics index."""
     return list(
         scan(
             es_client,
             query={"query": {"term": {"cluster_uuid": config["cluster_uuid"]}}},
-            index=config["indices_statistics_index_name"],
+            index=index_name or config["indices_statistics_index_name"],
         )
     )
 
 
-def run_statistics_script(run_method: RunMethod, config: Config) -> None:
-    """Run a statistics method with its parsed configuration map."""
+class RunWarningCapture(logging.Handler):
+    """Collect warning and error messages emitted while one command is running."""
+
+    def __init__(self) -> None:
+        """Initialize the in-memory message collection."""
+        super().__init__(level=logging.WARNING)
+        self.messages: list[str] = []
+        self.setFormatter(logging.Formatter("%(levelname)s: %(message)s"))
+
+    def emit(self, record: logging.LogRecord) -> None:
+        """Store a formatted warning or error record for the final run status."""
+        self.messages.append(self.format(record))
+
+
+def run_statistics_script(
+    run_method: RunMethod,
+    config: Config,
+    *,
+    record_run: bool = False,
+    run_upgrades: bool = False,
+    module_name: str | None = None,
+) -> None:
+    """Run a statistics method with optional upgrades and persisted run status."""
     logger = logging.getLogger(run_method.__module__)
+    started = datetime.now(UTC)
+    statistics_client = None
+    caught_error: Exception | None = None
+    root_logger = logging.getLogger()
+    warning_capture: RunWarningCapture | None = None
     try:
         logging.basicConfig(format='%(asctime)s [%(levelname)s] %(message)s')
-        logging.getLogger().setLevel(get_log_level(config))
+        root_logger.setLevel(get_log_level(config))
+        if record_run and config.get("indices_statistics_log"):
+            warning_capture = RunWarningCapture()
+            root_logger.addHandler(warning_capture)
         logger.info("Method %s started", run_method.__name__)
         collection_settings = get_elasticsearch_settings(config)
         statistics_settings = get_statistics_elasticsearch_settings(config)
@@ -463,6 +652,8 @@ def run_statistics_script(run_method: RunMethod, config: Config) -> None:
         statistics_client = create_elasticsearch_client(statistics_settings)
         runtime_config = dict(config)
         runtime_config[STATISTICS_CLIENT_CONFIG_KEY] = statistics_client
+        if run_upgrades:
+            run_pending_upgrades(statistics_client, runtime_config)
         logger.info(
             "Collection environment: %s:%s",
             collection_settings.host,
@@ -479,17 +670,48 @@ def run_statistics_script(run_method: RunMethod, config: Config) -> None:
             logger.info("Statistics Kibana environment: %s", kibana_settings.url)
         run_method(collection_client, runtime_config)
     except ConfigurationError as error:
+        caught_error = error
         logger.error("Configuration error: %s", error)
         raise
     except exceptions.NotFoundError as error:
+        caught_error = error
         logger.error("Exception NotFoundError occurred: %s", error)
         traceback.print_exc()
         raise
     except Exception as error:
+        caught_error = error
         logger.error("Exception occurred: %s, %s", error, type(error))
         traceback.print_exc()
         raise
     finally:
+        if warning_capture is not None:
+            root_logger.removeHandler(warning_capture)
+        log_index = config.get("indices_statistics_log")
+        if record_run and statistics_client is not None and log_index:
+            result = "error" if caught_error is not None else "ok"
+            result_detail = str(caught_error) if caught_error is not None else None
+            if caught_error is None and warning_capture and warning_capture.messages:
+                result = "warning"
+                result_detail = "\n".join(
+                    dict.fromkeys(warning_capture.messages)
+                )
+            try:
+                index_run_log(
+                    statistics_client,
+                    str(log_index),
+                    RunLog(
+                        timestamp=started,
+                        started=started,
+                        ended=datetime.now(UTC),
+                        module=module_name or run_method.__module__,
+                        version=get_application_version(),
+                        result=result,
+                        result_detail=result_detail,
+                    ),
+                    config,
+                )
+            except Exception:
+                logger.exception("Unable to write run log to %s", log_index)
         logger.debug("Method %s has reached its finalization step", run_method.__name__)
 
     logger.info("Method %s ended", run_method.__name__)

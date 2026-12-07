@@ -97,7 +97,10 @@ def test_snapshot_with_multiple_indices(es_client):
     # Setup (init)
     LOGGER.info("Setup: validating app1 resources and creating app_name2 resources")
     require_resources(es_client, ROLLOVER_TEST_NAME)
-    config = get_e2e_config(ArgParser.INDICES_STATISTICS, ["--actions", "ss"])
+    config = get_e2e_config(
+        ArgParser.INDICES_STATISTICS,
+        ["--modules", "snapshot_statistics"],
+    )
     repository_name = config["s3_repository_name"][0]
     register_resources(
         TEST_NAME,

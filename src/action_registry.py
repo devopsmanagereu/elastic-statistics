@@ -1,12 +1,33 @@
-"""Central definitions of actions supported by each statistics runner."""
+"""Central definitions of executable modules and their default methods."""
 
-INDICES_STATISTICS_ACTIONS = frozenset({"is"})
-SNAPSHOTS_STATISTICS_ACTIONS = frozenset({"ss"})
-DATA_ANALYTICS_ACTIONS = frozenset({"ps", "rsid", "nolc", "zero", "custom"})
+INDICES_STATISTICS_MODULE = "indices_statistics"
+SNAPSHOT_STATISTICS_MODULE = "snapshot_statistics"
+DATA_ANALYTICS_MODULE = "data_analytics"
+SETUP_MODULE = "setup"
+UPGRADES_MODULE = "upgrades"
 
-VALID_ACTIONS = (
-    INDICES_STATISTICS_ACTIONS
-    | SNAPSHOTS_STATISTICS_ACTIONS
-    | DATA_ANALYTICS_ACTIONS
+STATISTICS_MODULES = (
+    INDICES_STATISTICS_MODULE,
+    SNAPSHOT_STATISTICS_MODULE,
+    DATA_ANALYTICS_MODULE,
 )
-SNAPSHOT_REPOSITORY_ACTIONS = frozenset({"ps", "rsid", "ss"})
+MODULES = frozenset((*STATISTICS_MODULES, SETUP_MODULE, UPGRADES_MODULE))
+
+DEFAULT_MODULE_METHODS = {
+    INDICES_STATISTICS_MODULE: ("is",),
+    SNAPSHOT_STATISTICS_MODULE: ("ss",),
+    DATA_ANALYTICS_MODULE: ("ps",),
+}
+
+SNAPSHOT_REPOSITORY_ANALYTICS_METHODS = frozenset({"ps", "rsid"})
+
+
+def get_module_methods(config, module_name: str) -> tuple[str, ...]:
+    """Return the configured methods for a module, or its default methods."""
+    configured_modules = config.get("modules")
+    if not isinstance(configured_modules, dict):
+        return DEFAULT_MODULE_METHODS.get(module_name, ())
+    selected_methods = configured_modules.get(module_name)
+    if selected_methods is None:
+        return DEFAULT_MODULE_METHODS.get(module_name, ())
+    return tuple(selected_methods)

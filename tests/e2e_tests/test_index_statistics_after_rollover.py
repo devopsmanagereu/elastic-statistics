@@ -61,7 +61,7 @@ def test_index_statistics_after_rollover(es_client):
     setup_config = get_e2e_config(ArgParser.SETUP)
     snapshot_config = get_e2e_config(
         ArgParser.INDICES_STATISTICS,
-        ["--actions", "ss"],
+        ["--modules", "snapshot_statistics"],
     )
     statistics_index_name = setup_config["indices_statistics_index_name"]
     snapshot_statistics_index_name = setup_config["snapshot_statistics_index_name"]
@@ -160,7 +160,7 @@ def test_index_statistics_after_rollover(es_client):
     es_client.indices.refresh(index=f"{ROLLOVER_ALIAS}-*")
     indices_config = get_e2e_config(
         ArgParser.INDICES_STATISTICS,
-        ["--index", f"{ROLLOVER_ALIAS}-*", "--actions", "is"],
+        ["--indices", f"{ROLLOVER_ALIAS}-*", "--modules", "indices_statistics"],
     )
     run_indices_statistics(es_client, indices_config)
     es_client.indices.refresh(index=statistics_index_name)
@@ -175,6 +175,17 @@ def test_index_statistics_after_rollover(es_client):
     cluster_uuid = indices_config["cluster_uuid"]
     assert documents_by_id[f"{cluster_uuid}#{FIRST_ROLLOVER_INDEX}"]["state"] == "indexing_complete"
     assert documents_by_id[f"{cluster_uuid}#{SECOND_ROLLOVER_INDEX}"]["state"] == "is_write_index"
+
+    # A second collection exercises bulk update actions against stored models,
+    # including their epoch-millisecond dates, rather than just new documents.
+    LOGGER.info("Validation: collecting again to exercise updates of existing documents")
+    run_indices_statistics(es_client, indices_config)
+    es_client.indices.refresh(index=statistics_index_name)
+    updated_documents = load_with_scroll(es_client, indices_config)
+    assert len(updated_documents) == 2
+    assert {document["_id"] for document in updated_documents} == set(documents_by_id)
+    for document in updated_documents:
+        assert document["_source"]["state"] == documents_by_id[document["_id"]]["state"]
 
 
 if __name__ == "__main__":

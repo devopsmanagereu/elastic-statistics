@@ -85,7 +85,7 @@ def test_snapshots_to_multiple_repositories(es_client):
         )
     snapshot_config = get_e2e_config(
         ArgParser.INDICES_STATISTICS,
-        ["--actions", "ss"],
+        ["--modules", "snapshot_statistics"],
     )
     run_snapshot_statistics(es_client, snapshot_config)
     es_client.indices.refresh(index=snapshot_statistics_index_name)

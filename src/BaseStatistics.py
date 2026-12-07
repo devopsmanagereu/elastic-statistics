@@ -4,8 +4,24 @@ from abc import ABC
 from abc import abstractmethod
 from dataclasses import asdict
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
+
+
+def normalize_datetime_to_utc(value: datetime) -> datetime:
+    """Return a datetime expressed in UTC, treating naive values as UTC."""
+    if value.tzinfo is None:
+        return value.replace(tzinfo=UTC)
+    return value.astimezone(UTC)
+
+
+def format_datetime_as_utc(value: datetime) -> str:
+    """Format a datetime as a UTC ISO 8601 timestamp, preserving milliseconds."""
+    utc_value = normalize_datetime_to_utc(value)
+    timestamp = utc_value.strftime("%Y-%m-%dT%H:%M:%S")
+    if utc_value.microsecond:
+        timestamp += f".{utc_value.microsecond // 1000:03d}"
+    return f"{timestamp}Z"
 
 
 @dataclass(slots=True, kw_only=True)
@@ -15,6 +31,7 @@ class BaseStatistics(ABC):
     timestamp: datetime
     cluster_uuid: str
     last_update: datetime | None = None
+    last_seen: datetime | None = None
 
     @property
     @abstractmethod
@@ -23,11 +40,15 @@ class BaseStatistics(ABC):
 
     def to_document(self) -> dict[str, Any]:
         """Convert this statistics instance to an Elasticsearch document."""
-        document = {
-            key: value
-            for key, value in asdict(self).items()
-            if value is not None
-        }
+        document = {}
+        for key, value in asdict(self).items():
+            if value is None:
+                continue
+            document[key] = (
+                format_datetime_as_utc(value)
+                if isinstance(value, datetime)
+                else value
+            )
         timestamp = document.pop("timestamp", None)
         if timestamp is not None:
             document["@timestamp"] = timestamp

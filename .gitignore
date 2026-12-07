@@ -9,6 +9,11 @@ wheels/
 # Virtual environments
 .venv
 tests/e2e_tests/.created_resources.json
+tests/e2e_tests/minio.license
 tests/test_report/
 
 .idea/
+
+src/.env.custom
+assets/backup/
+bulk/

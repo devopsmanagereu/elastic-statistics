@@ -1,53 +1,44 @@
-"""Unit tests for actions executed by the data-analytics runner."""
+"""Unit tests for methods executed by the data-analytics runner."""
 
 import data_analytics
 import pytest
 
-from common import STATISTICS_CLIENT_CONFIG_KEY
-
-class ElasticsearchClientWithStatisticsIndex:
-    """Minimal client stub that reports the prerequisite index as available."""
-
-    def __init__(self):
-        self.indices = self
-
-    def exists(self, *, index: str) -> bool:
-        return index == "indices_statistics"
-
-
 @pytest.mark.unit
-def test_data_analytics_runs_snapshot_maintenance_actions(monkeypatch):
-    """Verify the data runner invokes both supported snapshot maintenance actions."""
-    client = ElasticsearchClientWithStatisticsIndex()
-    statistics_client = ElasticsearchClientWithStatisticsIndex()
-    calls = []
+def test_data_analytics_reports_indices_missing_from_snapshots(capsys):
+    """Verify snapshot checking reports cluster indices without a snapshot."""
+
+    class ElasticsearchClient:
+        """Provide cluster-index and snapshot responses for the report."""
+
+        def __init__(self):
+            """Expose one stub through the CAT and snapshot namespaces."""
+            self.cat = self
+            self.snapshot = self
+
+        def indices(self, **_kwargs):
+            """Return two current cluster indices."""
+            return [{"index": "logs-000001"}, {"index": "logs-000002"}]
+
+        def get(self, *, repository, snapshot):
+            """Return a snapshot containing one index no longer in the cluster."""
+            assert (repository, snapshot) == ("snapshots", "_all")
+            return {
+                "snapshots": [
+                    {
+                        "snapshot": "daily-2026.10.05",
+                        "indices": ["logs-000001", "logs-000000"],
+                    }
+                ]
+            }
+
+    client = ElasticsearchClient()
     config = {
-        "indices_statistics_index_name": "indices_statistics",
-        "index": "*",
-        "actions": ["rsid", "ps"],
-        "s3_repository_name": "snapshots",
-        STATISTICS_CLIENT_CONFIG_KEY: statistics_client,
+        "s3_repository_name": ["snapshots"],
     }
 
-    monkeypatch.setattr(data_analytics, "load_with_scroll", lambda *_: ["document"])
-    monkeypatch.setattr(
-        data_analytics,
-        "remove_snapshot_id_from_index",
-        lambda source_es, storage_es, repository, documents: calls.append(
-            ("rsid", source_es, storage_es, repository, documents)
-        ),
-    )
-    monkeypatch.setattr(
-        data_analytics,
-        "process_snapshots",
-        lambda source_es, storage_es, repository, received_config: calls.append(
-            ("ps", source_es, storage_es, repository, received_config)
-        ),
-    )
+    data_analytics.run_check_snapshots(client, config)
 
-    data_analytics.run_indices_statistics(client, config)
-
-    assert calls == [
-        ("rsid", client, statistics_client, "snapshots", ["document"]),
-        ("ps", client, statistics_client, "snapshots", config),
-    ]
+    output = capsys.readouterr().out
+    assert "logs-000002" in output
+    assert "logs-000000" in output
+    assert "daily-2026.10.05" in output

@@ -1,20 +1,26 @@
 """Unit tests for shared configuration and runtime helpers."""
 
 import logging
+from datetime import UTC, datetime
 from io import BytesIO
+from unittest.mock import Mock
 from urllib.error import HTTPError
 
 import pytest
+
+from bulk_test_support import BulkRecordingClient, decode_bulk, isolated_bulk_directory
 
 import common
 from common import ConfigurationError
 from common import create_elasticsearch_client
 from common import create_kibana_client
 from common import create_ssl_context
+from common import bulk_index_documents
 from common import ensure_index_exists
 from common import get_cluster_uuid
 from common import get_elasticsearch_settings
 from common import get_log_level
+from common import get_last_successful_run_version
 from common import get_statistics_elasticsearch_client
 from common import get_statistics_elasticsearch_settings
 from common import get_statistics_kibana_settings
@@ -22,7 +28,11 @@ from common import KibanaClient
 from common import KibanaRequestError
 from common import KibanaSettings
 from common import run_statistics_script
+from common import run_pending_upgrades
 from common import STATISTICS_CLIENT_CONFIG_KEY
+from common import update_last_seen_and_bulk_index
+from BaseStatistics import format_datetime_as_utc
+from IndexStatistics import IndexStatistics
 
 
 def connection_config(**overrides):
@@ -170,6 +180,56 @@ def test_create_kibana_client_uses_statistics_storage_credentials(monkeypatch):
 
     assert calls[0][0].url == "https://kibana.example.test:5601"
     assert calls[0][1] == ("statistics-user", "statistics-secret")
+
+
+@pytest.mark.unit
+def test_kibana_saved_object_import_disables_overwriting(monkeypatch):
+    """Verify dashboard imports cannot replace objects created outside this app."""
+    client = KibanaClient(
+        KibanaSettings(host="http://kibana.example.test", port="5601"),
+        ("elastic", "password"),
+    )
+    calls = []
+
+    def request(method, path, payload, content_type):
+        """Capture the import endpoint and emulate Kibana's success response."""
+        calls.append((method, path, payload, content_type))
+        return b'{"success": true}'
+
+    monkeypatch.setattr(client, "_request", request)
+
+    client.import_saved_objects("dashboard.ndjson", b'{"type":"dashboard"}\n')
+
+    assert calls[0][0:2] == (
+        "POST",
+        "/api/saved_objects/_import?overwrite=false",
+    )
+
+
+@pytest.mark.unit
+def test_kibana_saved_object_import_enables_overwriting_when_requested(monkeypatch):
+    """Verify an explicit setup option enables the Kibana overwrite API mode."""
+    client = KibanaClient(
+        KibanaSettings(host="http://kibana.example.test", port="5601"),
+        ("elastic", "password"),
+    )
+    calls = []
+
+    def request(method, path, payload, content_type):
+        """Capture the import endpoint and emulate Kibana's success response."""
+        calls.append((method, path, payload, content_type))
+        return b'{"success": true}'
+
+    monkeypatch.setattr(client, "_request", request)
+
+    client.import_saved_objects(
+        "dashboard.ndjson", b'{"type":"dashboard"}\n', overwrite=True
+    )
+
+    assert calls[0][0:2] == (
+        "POST",
+        "/api/saved_objects/_import?overwrite=true",
+    )
 
 
 @pytest.mark.unit
@@ -399,3 +459,326 @@ def test_run_statistics_script_propagates_a_runtime_failure(monkeypatch):
         run_statistics_script(failing_method, config)
 
     # destroy
+
+
+@pytest.mark.unit
+def test_update_last_seen_and_bulk_index_uses_bulk_and_checks_each_item():
+    """Verify observed statistics are timestamped and indexed in one bulk call."""
+    class BulkClient:
+        """Capture bulk operations and return successful item statuses."""
+
+        def __init__(self):
+            """Initialize an empty bulk-operation collection."""
+            self.operations = []
+
+        def bulk(self, *, operations):
+            """Record bulk operations and report a successful result for each item."""
+            operations = decode_bulk(operations)
+            self.operations = operations
+            return {
+                "errors": False,
+                "items": [
+                    {"index": {"status": 201}}
+                    for _ in operations[::2]
+                ],
+            }
+
+    statistics = IndexStatistics(
+        index="logs-000001",
+        timestamp=datetime(2026, 1, 1, tzinfo=UTC),
+        cluster_uuid="cluster-uuid",
+    )
+    client = BulkClient()
+
+    update_last_seen_and_bulk_index(client, [("statistics", statistics)])
+
+    assert statistics.last_seen is not None
+    assert statistics.last_update == statistics.last_seen
+    assert client.operations[0] == {
+        "index": {"_index": "statistics", "_id": "cluster-uuid#logs-000001"}
+    }
+    assert client.operations[1]["last_seen"] == format_datetime_as_utc(
+        statistics.last_seen
+    )
+
+
+@pytest.mark.unit
+def test_bulk_index_documents_raises_when_elasticsearch_reports_an_item_error():
+    """Verify bulk item failures cannot be silently treated as successful writes."""
+    class FailingBulkClient:
+        """Return a failed item in an otherwise valid bulk response."""
+
+        def bulk(self, *, operations):
+            """Return one failed index operation."""
+            assert operations
+            return {
+                "errors": True,
+                "items": [
+                    {
+                        "index": {
+                            "status": 403,
+                            "error": {"reason": "forbidden"},
+                        }
+                    }
+                ],
+            }
+
+    statistics = IndexStatistics(
+        index="logs-000001",
+        timestamp=datetime(2026, 1, 1, tzinfo=UTC),
+        cluster_uuid="cluster-uuid",
+    )
+
+    with pytest.raises(RuntimeError, match="forbidden"):
+        bulk_index_documents(FailingBulkClient(), [("statistics", statistics)])
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("alias_exists", [False, True])
+@pytest.mark.parametrize("ilm_policy", [None, {"policy": {"phases": {"hot": {"actions": {}}}}}])
+def test_failed_setup_logs_only_to_an_initialized_alias(
+    monkeypatch, caplog, alias_exists, ilm_policy,
+):
+    """Finalization cannot auto-create a plain log index after setup fails."""
+    statistics_client = Mock()
+    statistics_client.indices.exists_alias.return_value = alias_exists
+    statistics_client.bulk.return_value = {
+        "errors": False, "items": [{"index": {"status": 201}}],
+    }
+    clients = iter((object(), statistics_client))
+    monkeypatch.setattr(common, "create_elasticsearch_client", lambda _: next(clients))
+    setup_error = ConfigurationError("setup could not initialize storage")
+
+    def failed_setup(_client, _config):
+        raise setup_error
+
+    with pytest.raises(ConfigurationError) as raised:
+        run_statistics_script(
+            failed_setup,
+            connection_config(
+                log_level="WARNING",
+                indices_statistics_log="statistics-runs",
+                elastic_statistics_log_ilm_policy=ilm_policy,
+            ),
+            record_run=True,
+            module_name="setup",
+        )
+
+    assert raised.value is setup_error
+    statistics_client.indices.exists_alias.assert_called_once_with(name="statistics-runs")
+    if alias_exists:
+        lines = decode_bulk(statistics_client.bulk.call_args.kwargs["operations"])
+        assert lines[0] == {"index": {"_index": "statistics-runs", "require_alias": True}}
+        assert lines[1]["result"] == "error"
+        assert lines[1]["result_detail"] == str(setup_error)
+    else:
+        statistics_client.bulk.assert_not_called()
+        assert "Skipping run log: write alias statistics-runs is not initialized" in caplog.text
+
+
+@pytest.mark.unit
+def test_run_statistics_script_records_warnings_in_the_optional_run_log(monkeypatch):
+    """Verify a warning produces a warning run result with its message."""
+    class StatisticsClient(BulkRecordingClient):
+        """Capture run-log indexing requests."""
+
+        def __init__(self):
+            """Initialize without recorded requests."""
+            self.requests = []
+            self.indices = Mock()
+            self.indices.exists_alias.return_value = True
+
+        def index(self, **kwargs):
+            """Record the optional run-log document."""
+            self.requests.append(kwargs)
+
+    statistics_client = StatisticsClient()
+    clients = iter((object(), statistics_client))
+    monkeypatch.setattr(
+        common,
+        "create_elasticsearch_client",
+        lambda _settings: next(clients),
+    )
+
+    def run_method(_client, _config):
+        """Emit a recoverable warning while collecting statistics."""
+        logging.getLogger(__name__).warning("one index was unavailable")
+
+    run_statistics_script(
+        run_method,
+        connection_config(
+            log_level="WARNING",
+            indices_statistics_log="statistics-runs",
+        ),
+        record_run=True,
+    )
+
+    assert statistics_client.requests[0]["index"] == "statistics-runs"
+    document = statistics_client.requests[0]["document"]
+    assert document["version"] == common.get_application_version()
+    assert document["module"] == __name__
+    assert document["@timestamp"] == document["started"]
+    assert document["result"] == "warning"
+    assert document["result_detail"] == "WARNING: one index was unavailable"
+    assert document["started"] <= document["ended"]
+
+
+@pytest.mark.unit
+def test_run_statistics_script_records_each_warning_only_once(monkeypatch):
+    """Verify duplicate warnings occur once in the persisted run detail."""
+    class StatisticsClient(BulkRecordingClient):
+        """Capture the run-log document created by the shared runner."""
+
+        def __init__(self):
+            """Initialize without recorded indexing requests."""
+            self.requests = []
+            self.indices = Mock()
+            self.indices.exists_alias.return_value = True
+
+        def index(self, **kwargs):
+            """Record the run-log index request."""
+            self.requests.append(kwargs)
+
+    statistics_client = StatisticsClient()
+    clients = iter((object(), statistics_client))
+    monkeypatch.setattr(
+        common,
+        "create_elasticsearch_client",
+        lambda _settings: next(clients),
+    )
+
+    def run_method(_client, _config):
+        """Emit repeated and distinct warnings during one run."""
+        logger = logging.getLogger(__name__)
+        logger.warning("cannot parse index metadata")
+        logger.warning("cannot parse index metadata")
+        logger.warning("index access denied")
+        logger.warning("cannot parse index metadata")
+
+    run_statistics_script(
+        run_method,
+        connection_config(
+            log_level="WARNING",
+            indices_statistics_log="statistics-runs",
+        ),
+        record_run=True,
+    )
+
+    assert statistics_client.requests[0]["document"]["result_detail"] == (
+        "WARNING: cannot parse index metadata\nWARNING: index access denied"
+    )
+
+
+@pytest.mark.unit
+def test_run_statistics_script_records_an_error_before_reraising(monkeypatch):
+    """Verify a failed command records an error result and still fails its caller."""
+    class StatisticsClient(BulkRecordingClient):
+        """Capture the log document written from the runner's finalization step."""
+
+        def __init__(self):
+            """Initialize without recorded indexing requests."""
+            self.requests = []
+            self.indices = Mock()
+            self.indices.exists_alias.return_value = True
+
+        def index(self, **kwargs):
+            """Record one optional run-log indexing request."""
+            self.requests.append(kwargs)
+
+    statistics_client = StatisticsClient()
+    clients = iter((object(), statistics_client))
+    monkeypatch.setattr(
+        common,
+        "create_elasticsearch_client",
+        lambda _settings: next(clients),
+    )
+
+    def run_method(_client, _config):
+        """Raise the error that should be captured by the run log."""
+        raise RuntimeError("statistics storage is unavailable")
+
+    with pytest.raises(RuntimeError, match="statistics storage is unavailable"):
+        run_statistics_script(
+            run_method,
+            connection_config(
+                log_level="WARNING",
+                indices_statistics_log="statistics-runs",
+            ),
+            record_run=True,
+        )
+
+    document = statistics_client.requests[0]["document"]
+    assert document["result"] == "error"
+    assert document["result_detail"] == "statistics storage is unavailable"
+
+
+@pytest.mark.unit
+def test_run_pending_upgrades_executes_each_missing_version_in_order(monkeypatch):
+    """Verify upgrades between the last and current versions run sequentially."""
+    class StatisticsClient(BulkRecordingClient):
+        """Return a completed run from version 0.5.0."""
+
+        def __init__(self):
+            """Expose the index namespace expected by the upgrade lookup."""
+            self.indices = self
+            self.search_request = None
+
+        def exists(self, *, index):
+            """Report that the optional run-log index exists."""
+            assert index == "statistics-runs"
+            return True
+
+        def search(self, **kwargs):
+            """Return the latest successful run document."""
+            self.search_request = kwargs
+            return {"hits": {"hits": [{"_source": {"version": "0.5.0"}}]}}
+
+    executed_versions = []
+
+    def upgrade_0_6_0(_client, _config):
+        """Record the first required upgrade."""
+        executed_versions.append("0.6.0")
+
+    def upgrade_0_6_1(_client, _config):
+        """Record the second required upgrade."""
+        executed_versions.append("0.6.1")
+
+    monkeypatch.setattr(common, "get_application_version", lambda: "0.6.1")
+    monkeypatch.setattr(
+        common,
+        "get_upgrade_scripts",
+        lambda: (
+            ("0.6.1", upgrade_0_6_1),
+            ("0.6.0", upgrade_0_6_0),
+        ),
+    )
+    client = StatisticsClient()
+
+    run_pending_upgrades(client, {"indices_statistics_log": "statistics-runs"})
+
+    assert executed_versions == ["0.6.0", "0.6.1"]
+    assert client.search_request["sort"] == [{"ended": {"order": "desc"}}]
+
+
+@pytest.mark.unit
+def test_get_last_successful_run_version_uses_a_legacy_baseline_without_version():
+    """Verify pre-versioned run logs trigger all registered future upgrades."""
+    class StatisticsClient(BulkRecordingClient):
+        """Return a successful legacy run-log document without a version field."""
+
+        def __init__(self):
+            """Expose the index API used before searching the log index."""
+            self.indices = self
+
+        def exists(self, *, index):
+            """Report the requested log index as present."""
+            return index == "statistics-runs"
+
+        def search(self, **_kwargs):
+            """Return one legacy log document."""
+            return {"hits": {"hits": [{"_source": {"result": "ok"}}]}}
+
+    assert (
+        get_last_successful_run_version(StatisticsClient(), "statistics-runs")
+        == "0.0.0"
+    )

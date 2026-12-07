@@ -118,6 +118,7 @@ def test_run_setup_script_uses_values_from_the_e2e_dotenv_file(monkeypatch):
         lambda _: {
             "ELASTIC_HOST": "https://localhost",
             "ELASTIC_PASSWORD": "test-password",
+            "CA_CERTS": "./certs/ca/ca.crt,/absolute/ca.crt",
             "EMPTY_VALUE": None,
         },
     )
@@ -142,8 +143,13 @@ def test_run_setup_script_uses_values_from_the_e2e_dotenv_file(monkeypatch):
             "cwd": environment.TESTS_DIRECTORY,
             "env": {
                 **environment.os.environ,
+                "PYTHON_DOTENV_DISABLED": "1",
                 "ELASTIC_HOST": "https://localhost",
                 "ELASTIC_PASSWORD": "test-password",
+                "CA_CERTS": (
+                    f"{(environment.E2E_DOTENV_PATH.parent / 'certs/ca/ca.crt').resolve()},"
+                    "/absolute/ca.crt"
+                ),
             },
             "check": True,
         }

@@ -27,6 +27,7 @@ from common import ConfigurationError
 from common import create_elasticsearch_client
 from common import create_ssl_context
 from common import get_elasticsearch_settings
+from common import parse_ca_certs
 
 
 def parse_arguments() -> argparse.Namespace:
@@ -83,6 +84,15 @@ def run_setup_script() -> None:
     e2e_environment = {
         key: value for key, value in dotenv_values_map.items() if value is not None
     }
+    # The child already receives the selected e2e environment. Loading src/.env
+    # again would silently mix in unrelated local policies and asset settings.
+    e2e_environment["PYTHON_DOTENV_DISABLED"] = "1"
+    if e2e_environment.get("CA_CERTS"):
+        e2e_environment["CA_CERTS"] = ",".join(
+            str((E2E_DOTENV_PATH.parent / path).resolve())
+            if not Path(path).is_absolute() else path
+            for path in parse_ca_certs(e2e_environment["CA_CERTS"])
+        )
     subprocess.run(
         [sys.executable, str(SETUP_SCRIPT_PATH)],
         cwd=TESTS_DIRECTORY,
@@ -100,7 +110,7 @@ def setup_e2e_resources() -> None:
 
     config = ArgParser(
         ArgParser.INDICES_STATISTICS,
-        argv=["--actions", "ss"],
+        argv=["--modules", "snapshot_statistics"],
         dotenv_path=E2E_DOTENV_PATH,
     ).get_config()
     validate_e2e_setup_configuration(config)

@@ -1,6 +1,7 @@
 """Create Elasticsearch statistics resources and Kibana dashboards."""
 
 from collections.abc import Mapping, Sequence
+from datetime import datetime
 import json
 import logging
 from pathlib import Path
@@ -10,6 +11,7 @@ from typing import Any
 from arg_parser import ArgParser
 from common import ConfigurationError
 from common import create_kibana_client
+from common import get_application_version
 from common import get_statistics_elasticsearch_client
 from common import KibanaRequestError
 from common import run_statistics_script
@@ -19,91 +21,46 @@ LOGGER = logging.getLogger(__name__)
 
 SINGLE_NODE_INDEX_SETTINGS = {"number_of_replicas": 0}
 ASSETS_DIRECTORY = Path(__file__).resolve().parent.parent / "assets"
+ASSET_DIRECTORIES = ("dashboard", "search", "visualization")
+INDEX_ASSET_DIRECTORY = "index"
+DASHBOARD_ASSET_DIRECTORY = "dashboard"
+TOP_ALIASES_DASHBOARD_ASSET = "dashboard/top_aliases_dashboard.ndjson"
+HOURLY_DOCUMENTS_DASHBOARD_ASSET = "dashboard/hourly_index_documents_dashboard.ndjson"
 INDICES_DATA_VIEW_ID = "elastic-statistics-indices-data-view"
 HOURLY_DATA_VIEW_ID = "elastic-statistics-hourly-data-view"
 TOP_ALIASES_DASHBOARD_ID = "elastic-statistics-top-aliases"
 HOURLY_DOCUMENTS_DASHBOARD_ID = "elastic-statistics-hourly-index-documents"
-
-# These fields are written by get_index_stats(), process_non_deleted_indices(),
-# and add_snapshot_id_to_index() in indices_statistics.py.
-INDICES_STATISTICS_MAPPINGS = {
-    "dynamic": "strict",
-    "properties": {
-        "@timestamp": {"type": "date"},
-        "cluster_uuid": {"type": "keyword"},
-        "index": {"type": "keyword"},
-        "state": {"type": "keyword"},
-        "state_details": {"type": "keyword"},
-        "rollover_alias": {"type": "keyword"},
-        "alias": {"type": "keyword"},
-        "alias_found": {"type": "boolean"},
-        "is_write_index": {"type": "boolean"},
-        "rollover_date": {"type": "date", "format": "epoch_millis"},
-        "rollover_date_as_string": {"type": "date"},
-        "creation_date": {"type": "date", "format": "epoch_millis"},
-        "creation_date_as_string": {"type": "date"},
-        "pri_store_size_in_mb": {"type": "long"},
-        "store_size_in_mb": {"type": "long"},
-        "fields_count": {"type": "integer"},
-        "docs_count": {"type": "long"},
-        "timestamp_min": {"type": "date", "format": "epoch_millis"},
-        "timestamp_min_as_string": {"type": "date"},
-        "timestamp_max": {"type": "date", "format": "epoch_millis"},
-        "timestamp_max_as_string": {"type": "date"},
-        "time_range": {"type": "double"},
-        "timestamp_range_hours": {"type": "double"},
-        "timestamp_range_days": {"type": "double"},
-        "log_size_avg_in_kb": {"type": "double"},
-        "docs_per_hour": {"type": "double"},
-        "mb_per_hour": {"type": "double"},
-        "last_update": {"type": "date"},
-        "rename_pattern": {"type": "keyword"},
-        "rename_replacement": {"type": "keyword"},
-        "snapshots": {"type": "keyword"},
-        "latest_snapshot": {"type": "keyword"},
-        "snapshot_count": {"type": "integer"},
-    },
+INDEX_METADATA_CONFIGURATION_DEFAULTS = {
+    "index_metadata_name_prefix": "prefix",
+    "index_metadata_name_application": "application",
+    "index_metadata_name_ilmseqnum": "ilm_seq_num",
+    "index_metadata_name_ilmseqdate": "ilm_seq_date",
 }
 
 
-HOURLY_INDICES_STATISTICS_MAPPINGS = {
-    "dynamic": "strict",
-    "properties": {
-        "@timestamp": {"type": "date"},
-        "index_name": {"type": "keyword"},
-        "docs_count": {"type": "long"},
-        "avg_log_size_in_mb": {"type": "double"},
-    },
-}
+def load_index_mapping_asset(asset_name: str) -> dict[str, Any]:
+    """Load and validate one Elasticsearch mapping declared as an index asset."""
+    asset_path = ASSETS_DIRECTORY / INDEX_ASSET_DIRECTORY / asset_name
+    try:
+        mapping = json.loads(asset_path.read_text(encoding="utf-8"))
+    except FileNotFoundError as error:
+        raise FileNotFoundError(f"Elasticsearch index asset is missing: {asset_path}.") from error
+    except json.JSONDecodeError as error:
+        raise ValueError(f"Elasticsearch index asset is invalid: {asset_path}.") from error
+    if not isinstance(mapping, dict) or not isinstance(mapping.get("properties"), dict):
+        raise ValueError(
+            f"Elasticsearch index asset must define a properties object: {asset_path}."
+        )
+    return mapping
 
 
-SNAPSHOT_STATISTICS_MAPPINGS = {
-    "dynamic": "strict",
-    "properties": {
-        "@timestamp": {"type": "date"},
-        "cluster_uuid": {"type": "keyword"},
-        "last_update": {"type": "date"},
-        "snapshot_name": {"type": "keyword"},
-        "snapshot_uuid": {"type": "keyword"},
-        "repository_name": {"type": "keyword"},
-        "repository_type": {"type": "keyword"},
-        "repository_priority": {"type": "integer"},
-        "es_version": {"type": "keyword"},
-        "es_version_id": {"type": "long"},
-        "created_at": {"type": "date"},
-        "finished_at": {"type": "date"},
-        "duration_ms": {"type": "long"},
-        "snapshot_state": {"type": "keyword"},
-        "total_indices": {"type": "integer"},
-        "total_shards": {"type": "integer"},
-        "successful_shards": {"type": "integer"},
-        "failed_shards": {"type": "integer"},
-        "include_global_state": {"type": "boolean"},
-        "slm_policy": {"type": "keyword"},
-        "indices": {"type": "keyword"},
-        "feature_states": {"type": "keyword"},
-    },
-}
+# These mappings are assets so they can be reviewed and deployed independently.
+INDICES_STATISTICS_MAPPINGS = load_index_mapping_asset("indices_statistics.json")
+HOURLY_INDICES_STATISTICS_MAPPINGS = load_index_mapping_asset(
+    "indices_statistics_hourly.json"
+)
+SNAPSHOT_STATISTICS_MAPPINGS = load_index_mapping_asset("snapshot_statistics.json")
+RUN_LOG_MAPPINGS = load_index_mapping_asset("indices_statistics_log.json")
 
 
 def configuration_differences(
@@ -147,10 +104,57 @@ def expected_index_configuration(mappings: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
-def validate_existing_index(
-    es_client, index_name: str, mappings: Mapping[str, Any]
+def add_missing_mapping_properties(
+    es_client,
+    index_name: str,
+    mappings: Mapping[str, Any],
+    existing_configuration: Mapping[str, Any],
 ) -> None:
-    """Require an existing statistics index to match the requested configuration."""
+    """Add missing stored fields and synchronize managed runtime definitions."""
+    expected_properties = mappings.get("properties")
+    existing_mappings = existing_configuration.get("mappings")
+    if not isinstance(expected_properties, Mapping) or not isinstance(
+        existing_mappings, Mapping
+    ):
+        return
+    existing_properties = existing_mappings.get("properties")
+    if not isinstance(existing_properties, dict):
+        return
+
+    additions = {
+        field_name: field_mapping
+        for field_name, field_mapping in expected_properties.items()
+        if field_name not in existing_properties
+    }
+    runtime_additions = {
+        field_name: field_mapping
+        for field_name, field_mapping in mappings.get("runtime", {}).items()
+        if existing_mappings.get("runtime", {}).get(field_name) != field_mapping
+    }
+    if not additions and not runtime_additions:
+        return
+
+    update = {}
+    if additions:
+        update["properties"] = additions
+    if runtime_additions:
+        update["runtime"] = runtime_additions
+    es_client.indices.put_mapping(index=index_name, **update)
+    existing_properties.update(additions)
+    if runtime_additions:
+        existing_mappings.setdefault("runtime", {}).update(runtime_additions)
+    LOGGER.info(
+        "Added mapping fields to %s: %s",
+        index_name,
+        ", ".join(sorted(set(additions) | set(runtime_additions))),
+    )
+
+
+def validate_existing_index(
+    es_client, index_name: str, mappings: Mapping[str, Any],
+    *, lifecycle: Mapping[str, str] | None = None,
+) -> bool:
+    """Validate an existing index without replacing conflicting configuration."""
     response = es_client.indices.get(index=index_name)
     try:
         existing_configuration = response[index_name]
@@ -160,21 +164,31 @@ def validate_existing_index(
             "return its configuration."
         ) from error
 
-    differences = configuration_differences(
-        expected_index_configuration(mappings), existing_configuration
+    add_missing_mapping_properties(
+        es_client,
+        index_name,
+        mappings,
+        existing_configuration,
     )
+    expected = expected_index_configuration(mappings)
+    if lifecycle is not None:
+        expected["settings"]["index"]["lifecycle"] = dict(lifecycle)
+    differences = configuration_differences(expected, existing_configuration)
     if differences:
-        raise ConfigurationError(
-            f"Existing index {index_name!r} does not match the requested "
-            f"configuration: {'; '.join(differences)}."
+        LOGGER.warning(
+            "Index already exists and it is different from current version: %s",
+            index_name,
         )
+        LOGGER.debug("Index %s differences: %s", index_name, "; ".join(differences))
+        return False
+    return True
 
 
 def create_or_validate_index(es_client, index_name: str, mappings: Mapping[str, Any]) -> None:
     """Create a statistics index or verify it already has the expected settings."""
     if es_client.indices.exists(index=index_name):
-        validate_existing_index(es_client, index_name, mappings)
-        LOGGER.info("Index %s already exists with the expected configuration", index_name)
+        if validate_existing_index(es_client, index_name, mappings):
+            LOGGER.info("Index %s already exists with the expected configuration", index_name)
         return
 
     es_client.indices.create(
@@ -185,38 +199,180 @@ def create_or_validate_index(es_client, index_name: str, mappings: Mapping[str, 
     LOGGER.info("Created index %s", index_name)
 
 
+def create_or_validate_statistics_index(
+    es_client,
+    index_name: str,
+    mappings: Mapping[str, Any],
+    ilm_policy: Mapping[str, Any] | None,
+) -> None:
+    """Set up a rolling write alias when an ILM policy is configured."""
+    if ilm_policy is None:
+        create_or_validate_index(es_client, index_name, mappings)
+        return
+
+    alias_exists = es_client.indices.exists_alias(name=index_name)
+    if not alias_exists and es_client.indices.exists(index=index_name):
+        raise ConfigurationError(
+            f"Cannot create write alias {index_name!r}: an index or data stream "
+            "already uses that name. Migrate it or configure a different index name."
+        )
+
+    existing_alias = (
+        es_client.indices.get_alias(name=index_name) if alias_exists else {}
+    )
+    if alias_exists:
+        write_indices = [
+            name for name, definition in existing_alias.items()
+            if definition["aliases"][index_name].get("is_write_index") is True
+        ]
+        if len(write_indices) != 1:
+            raise ConfigurationError(
+                f"Alias {index_name!r} must have exactly one explicit write index."
+            )
+
+    policy_name = f"{index_name}-policy"
+    lifecycle = {"name": policy_name, "rollover_alias": index_name}
+    settings = {
+        **SINGLE_NODE_INDEX_SETTINGS,
+        "index.lifecycle.name": policy_name,
+        "index.lifecycle.rollover_alias": index_name,
+    }
+    es_client.ilm.put_lifecycle(name=policy_name, body=dict(ilm_policy))
+    es_client.indices.put_index_template(
+        name=f"{index_name}-template",
+        index_patterns=[f"{index_name}-*"],
+        template={"settings": settings, "mappings": dict(mappings)},
+    )
+
+    if alias_exists:
+        for concrete_index in existing_alias:
+            validate_existing_index(
+                es_client, concrete_index, mappings, lifecycle=lifecycle
+            )
+        LOGGER.info("Write alias %s already exists", index_name)
+        return
+
+    initial_index = f"{index_name}-000001"
+    if es_client.indices.exists(index=initial_index):
+        raise ConfigurationError(
+            f"Cannot bootstrap {index_name!r}: index {initial_index!r} already "
+            "exists without the write alias. Restore the alias before running setup."
+        )
+    es_client.indices.create(
+        index=initial_index,
+        mappings=dict(mappings),
+        settings=settings,
+        aliases={index_name: {"is_write_index": True}},
+    )
+    LOGGER.info("Created index %s with write alias %s", initial_index, index_name)
+
+
 def create_indices_statistics_index(es_client, config) -> None:
     """Verify access and create or validate the primary statistics index."""
     authenticated_user = es_client.security.authenticate()
     LOGGER.info("Authenticated as %s", authenticated_user["username"])
-    create_or_validate_index(
+    create_or_validate_statistics_index(
         es_client,
         config["indices_statistics_index_name"],
-        INDICES_STATISTICS_MAPPINGS,
+        mappings_with_index_metadata(INDICES_STATISTICS_MAPPINGS, config),
+        config.get("indices_statistics_ilm_policy"),
     )
+
+
+def mappings_with_index_metadata(
+    mappings: Mapping[str, Any], config: Mapping[str, Any]
+) -> dict[str, Any]:
+    """Return mappings extended with configured index and data-stream metadata fields."""
+    configured_field_names = tuple(
+        str(config.get(config_key, default_value)).strip()
+        for config_key, default_value in INDEX_METADATA_CONFIGURATION_DEFAULTS.items()
+    )
+    metadata_fields = configured_field_names
+    duplicate_fields = sorted(
+        field_name
+        for field_name in set(metadata_fields)
+        if metadata_fields.count(field_name) > 1
+    )
+    if duplicate_fields:
+        raise ConfigurationError(
+            "Index metadata field names must be distinct: "
+            + ", ".join(duplicate_fields)
+            + "."
+        )
+
+    mapping_properties = mappings["properties"]
+    conflicting_fields = sorted(set(metadata_fields).intersection(mapping_properties))
+    if conflicting_fields:
+        raise ConfigurationError(
+            "Index metadata fields cannot replace built-in statistics fields: "
+            + ", ".join(conflicting_fields)
+            + "."
+        )
+
+    configured_mappings = json.loads(json.dumps(mappings))
+    configured_mappings["properties"].update(
+        {
+            field_name: (
+                {"type": "date", "format": "yyyy.MM.dd"}
+                if config_key == "index_metadata_name_ilmseqdate"
+                else {"type": "keyword"}
+            )
+            for config_key, field_name in zip(
+                INDEX_METADATA_CONFIGURATION_DEFAULTS,
+                metadata_fields,
+                strict=True,
+            )
+        }
+    )
+    application_runtime = configured_mappings.get("runtime", {}).get("application")
+    if isinstance(application_runtime, dict):
+        script = application_runtime.get("script")
+        if isinstance(script, dict):
+            script.setdefault("params", {})["application_field"] = configured_field_names[1]
+    return configured_mappings
 
 
 def create_hourly_indices_statistics_index(es_client, config) -> None:
     """Create or validate the separate hourly-statistics index."""
-    create_or_validate_index(
+    create_or_validate_statistics_index(
         es_client,
         config["indices_statistics_hourly_index_name"],
-        HOURLY_INDICES_STATISTICS_MAPPINGS,
+        mappings_with_index_metadata(HOURLY_INDICES_STATISTICS_MAPPINGS, config),
+        config.get("indices_statistics_hourly_ilm_policy"),
     )
 
 
 def create_snapshot_statistics_index(es_client, config) -> None:
     """Create or validate the snapshot-statistics index."""
-    create_or_validate_index(
+    create_or_validate_statistics_index(
         es_client,
         config["snapshot_statistics_index_name"],
         SNAPSHOT_STATISTICS_MAPPINGS,
+        config.get("snapshot_statistics_ilm_policy"),
     )
+
+
+def create_indices_statistics_log_index(es_client, config) -> None:
+    """Bootstrap run-log storage with the configured ILM policy and write alias."""
+    log_index_name = config.get("indices_statistics_log")
+    if log_index_name:
+        ilm_policy = config.get("elastic_statistics_log_ilm_policy")
+        if ilm_policy is None:
+            raise ConfigurationError(
+                "ELASTIC_STATISTICS_LOG_ILM_POLICY must be configured when "
+                "ELASTIC_STATISTICS_LOG is set."
+            )
+        create_or_validate_statistics_index(
+            es_client, str(log_index_name), RUN_LOG_MAPPINGS,
+            ilm_policy,
+        )
 
 
 def setup_elasticsearch(es_client, config) -> None:
     """Create the configured Elasticsearch indices for statistics collection."""
     statistics_es_client = get_statistics_elasticsearch_client(es_client, config)
+    if config.get("indices_statistics_log"):
+        create_indices_statistics_log_index(statistics_es_client, config)
     create_indices_statistics_index(statistics_es_client, config)
     if config["log_hourly"]:
         create_hourly_indices_statistics_index(statistics_es_client, config)
@@ -253,8 +409,8 @@ def get_optional_data_view(kibana_client, data_view_id: str) -> dict[str, Any] |
         ) from error
 
 
-def ensure_no_conflicting_data_view(kibana_client, index_name: str) -> None:
-    """Reject a data view with the requested title but a different ID."""
+def ensure_no_conflicting_data_view(kibana_client, index_name: str) -> bool:
+    """Return whether no other data view owns the requested title."""
     response = kibana_client.request_json("GET", "/api/data_views")
     data_views = response.get("data_view", response.get("data_views", []))
     if not isinstance(data_views, list):
@@ -266,27 +422,37 @@ def ensure_no_conflicting_data_view(kibana_client, index_name: str) -> None:
         if data_view.get("name") == index_name or data_view.get("title") == index_name
     ]
     if conflicting_ids:
-        raise ConfigurationError(
-            f"Kibana already has a data view for {index_name!r} with incompatible "
-            f"ID(s): {', '.join(conflicting_ids)}."
+        LOGGER.warning(
+            "Data view already exists and it is different from current version: %s",
+            index_name,
         )
+        LOGGER.debug("Conflicting data-view IDs for %s: %s", index_name, conflicting_ids)
+        return False
+    return True
 
 
 def create_data_view(kibana_client, data_view_id: str, index_name: str) -> None:
-    """Create a data view or require the existing view to match exactly."""
+    """Create a data view without replacing an existing incompatible object."""
     desired_data_view = expected_data_view(data_view_id, index_name)
     existing_data_view = get_optional_data_view(kibana_client, data_view_id)
     if existing_data_view is not None:
         differences = configuration_differences(desired_data_view, existing_data_view)
         if differences:
-            raise ConfigurationError(
-                f"Existing Kibana data view {data_view_id!r} does not match the "
-                f"requested configuration: {'; '.join(differences)}."
+            LOGGER.warning(
+                "Data view already exists and it is different from current version: %s",
+                data_view_id,
             )
+            LOGGER.debug(
+                "Data-view %s differences: %s",
+                data_view_id,
+                "; ".join(differences),
+            )
+            return
         LOGGER.info("Kibana data view %s already has the expected configuration", index_name)
         return
 
-    ensure_no_conflicting_data_view(kibana_client, index_name)
+    if not ensure_no_conflicting_data_view(kibana_client, index_name):
+        return
     kibana_client.request_json(
         "POST",
         "/api/data_views/data_view",
@@ -295,9 +461,35 @@ def create_data_view(kibana_client, data_view_id: str, index_name: str) -> None:
     LOGGER.info("Created Kibana data view %s", index_name)
 
 
-def load_dashboard_asset(asset_name: str) -> bytes:
-    """Load one exported Kibana dashboard archive from the assets directory."""
+def get_asset_path(asset_name: str) -> Path:
+    """Return the bundled asset path, accepting legacy dashboard-only filenames."""
     asset_path = ASSETS_DIRECTORY / asset_name
+    if asset_path.is_file():
+        return asset_path
+
+    legacy_dashboard_path = ASSETS_DIRECTORY / DASHBOARD_ASSET_DIRECTORY / asset_name
+    if Path(asset_name).parent == Path(".") and legacy_dashboard_path.is_file():
+        return legacy_dashboard_path
+    return asset_path
+
+
+def get_managed_asset_names() -> tuple[str, ...]:
+    """Return every bundled saved-object archive from the managed asset folders."""
+    asset_names = []
+    for directory_name in ASSET_DIRECTORIES:
+        directory = ASSETS_DIRECTORY / directory_name
+        if not directory.exists():
+            continue
+        asset_names.extend(
+            asset_path.relative_to(ASSETS_DIRECTORY).as_posix()
+            for asset_path in sorted(directory.glob("*.ndjson"))
+        )
+    return tuple(asset_names)
+
+
+def load_dashboard_asset(asset_name: str) -> bytes:
+    """Load one exported Kibana saved-object archive from the assets directory."""
+    asset_path = get_asset_path(asset_name)
     try:
         dashboard = asset_path.read_bytes()
     except FileNotFoundError as error:
@@ -341,20 +533,16 @@ def get_optional_saved_object(kibana_client, object_type: str, object_id: str):
         raise
 
 
-def import_dashboard_asset(kibana_client, dashboard_id: str, asset_name: str) -> None:
-    """Import a dashboard asset or validate every saved object it declares."""
+def import_saved_object_asset(
+    kibana_client,
+    asset_name: str,
+    *,
+    overwrite_assets: bool = False,
+    asset_label: str = "Kibana asset",
+) -> None:
+    """Import one asset archive and replace conflicts only when explicitly enabled."""
     dashboard = load_dashboard_asset(asset_name)
     expected_saved_objects = parse_dashboard_asset(asset_name)
-    dashboard_ids = {
-        saved_object["id"]
-        for saved_object in expected_saved_objects
-        if saved_object["type"] == "dashboard"
-    }
-    if dashboard_id not in dashboard_ids:
-        raise ValueError(
-            f"Kibana dashboard asset {asset_name} does not contain dashboard "
-            f"{dashboard_id!r}."
-        )
 
     existing_saved_objects = [
         get_optional_saved_object(
@@ -364,14 +552,19 @@ def import_dashboard_asset(kibana_client, dashboard_id: str, asset_name: str) ->
     ]
     if all(saved_object is None for saved_object in existing_saved_objects):
         kibana_client.import_saved_objects(asset_name, dashboard)
-        LOGGER.info("Created Kibana dashboard %s", dashboard_id)
+        LOGGER.info("Created %s from %s", asset_label.lower(), asset_name)
         return
 
     if any(saved_object is None for saved_object in existing_saved_objects):
-        raise ConfigurationError(
-            f"Kibana dashboard asset {asset_name!r} is only partially present. "
-            "Resolve or remove the existing saved objects before running setup again."
+        if overwrite_assets:
+            kibana_client.import_saved_objects(asset_name, dashboard, overwrite=True)
+            LOGGER.info("Overwrote %s from %s", asset_label.lower(), asset_name)
+            return
+        LOGGER.warning(
+            "%s already exists and it is different from current version", asset_label
         )
+        LOGGER.debug("Kibana asset %s is only partially present.", asset_name)
+        return
 
     for expected_saved_object, existing_saved_object in zip(
         expected_saved_objects, existing_saved_objects, strict=True
@@ -384,13 +577,176 @@ def import_dashboard_asset(kibana_client, dashboard_id: str, asset_name: str) ->
             expected_configuration, existing_saved_object
         )
         if differences:
-            raise ConfigurationError(
-                "Existing Kibana saved object "
-                f"{expected_saved_object['type']}/{expected_saved_object['id']} does "
-                f"not match the requested configuration: {'; '.join(differences)}."
+            if overwrite_assets:
+                kibana_client.import_saved_objects(asset_name, dashboard, overwrite=True)
+                LOGGER.info("Overwrote %s from %s", asset_label.lower(), asset_name)
+                return
+            LOGGER.warning(
+                "%s already exists and it is different from current version", asset_label
             )
+            LOGGER.debug(
+                "Dashboard object %s/%s differences: %s",
+                expected_saved_object["type"],
+                expected_saved_object["id"],
+                "; ".join(differences),
+            )
+            return
 
-    LOGGER.info("Kibana dashboard %s already has the expected configuration", dashboard_id)
+    LOGGER.info("%s from %s already has the expected configuration", asset_label, asset_name)
+
+
+def import_dashboard_asset(
+    kibana_client,
+    dashboard_id: str,
+    asset_name: str,
+    *,
+    overwrite_assets: bool = False,
+) -> None:
+    """Import one dashboard archive and replace conflicts only when explicitly enabled."""
+    dashboard_ids = {
+        saved_object["id"]
+        for saved_object in parse_dashboard_asset(asset_name)
+        if saved_object["type"] == "dashboard"
+    }
+    if dashboard_id not in dashboard_ids:
+        raise ValueError(
+            f"Kibana dashboard asset {asset_name} does not contain dashboard "
+            f"{dashboard_id!r}."
+        )
+    import_saved_object_asset(
+        kibana_client,
+        asset_name,
+        overwrite_assets=overwrite_assets,
+        asset_label="Dashboard",
+    )
+
+
+def get_asset_backup_directory(config: Mapping[str, Any]) -> Path | None:
+    """Create and return the requested pre-change asset backup directory."""
+    backup_root = config.get("backup_assets", False)
+    if not backup_root:
+        return None
+
+    backup_root_path = Path(str(backup_root)).expanduser()
+    if not backup_root_path.is_dir():
+        raise ConfigurationError(
+            "BACKUP_ASSETS must be an existing directory: "
+            f"{backup_root_path}."
+        )
+
+    backup_directory = backup_root_path / (
+        f"{datetime.now().strftime('%Y%m%d%H%M%S')}_backup_before_version_"
+        f"{get_application_version()}"
+    )
+    try:
+        backup_directory.mkdir()
+    except FileExistsError as error:
+        raise ConfigurationError(
+            f"Asset backup directory already exists: {backup_directory}."
+        ) from error
+    return backup_directory
+
+
+def backup_existing_assets(kibana_client, config: Mapping[str, Any]) -> Path | None:
+    """Export configured Kibana assets and managed data views before a change."""
+    backup_directory = get_asset_backup_directory(config)
+    if backup_directory is None:
+        return None
+
+    data_views = []
+    for data_view_id in (INDICES_DATA_VIEW_ID, HOURLY_DATA_VIEW_ID):
+        data_view = get_optional_data_view(kibana_client, data_view_id)
+        if data_view is not None:
+            data_views.append(data_view)
+    if data_views:
+        (backup_directory / "data_views.json").write_text(
+            json.dumps(data_views, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+
+    for asset_name in get_managed_asset_names():
+        existing_objects = [
+            {"type": saved_object["type"], "id": saved_object["id"]}
+            for saved_object in parse_dashboard_asset(asset_name)
+            if get_optional_saved_object(
+                kibana_client, saved_object["type"], saved_object["id"]
+            )
+            is not None
+        ]
+        if not existing_objects:
+            continue
+        asset_backup = kibana_client.export_saved_objects(existing_objects)
+        if not asset_backup.strip():
+            continue
+        asset_backup_path = backup_directory / asset_name
+        asset_backup_path.parent.mkdir(parents=True, exist_ok=True)
+        asset_backup_path.write_bytes(asset_backup)
+
+    LOGGER.info("Backed up managed Kibana assets to %s", backup_directory)
+    return backup_directory
+
+
+def delete_managed_assets(kibana_client) -> None:
+    """Delete every saved object bundled by the application, preserving unrelated ones."""
+    deletion_order = {"dashboard": 0, "visualization": 1, "search": 2}
+    managed_objects = {
+        (saved_object["type"], saved_object["id"])
+        for asset_name in get_managed_asset_names()
+        for saved_object in parse_dashboard_asset(asset_name)
+    }
+    for object_type, object_id in sorted(
+        managed_objects,
+        key=lambda item: (deletion_order.get(item[0], 3), item[0], item[1]),
+    ):
+        try:
+            kibana_client.request_json(
+                "DELETE", f"/api/saved_objects/{object_type}/{object_id}"
+            )
+        except KibanaRequestError as error:
+            if error.status_code == 404:
+                continue
+            raise
+        LOGGER.info("Deleted Kibana saved object %s/%s", object_type, object_id)
+
+    for data_view_id in (INDICES_DATA_VIEW_ID, HOURLY_DATA_VIEW_ID):
+        try:
+            kibana_client.request_json(
+                "DELETE", f"/api/data_views/data_view/{data_view_id}"
+            )
+        except KibanaRequestError as error:
+            if error.status_code == 404:
+                continue
+            raise
+        LOGGER.info("Deleted Kibana data view %s", data_view_id)
+
+
+def get_managed_index_names(config: Mapping[str, Any]) -> tuple[str, ...]:
+    """Return configured Elasticsearch indices created and owned by this application."""
+    index_names = [
+        str(config.get("indices_statistics_index_name", "indices_statistics")),
+        str(
+            config.get(
+                "indices_statistics_hourly_index_name", "indices_statistics_hourly"
+            )
+        ),
+        str(config.get("snapshot_statistics_index_name", "snapshot_statistics")),
+    ]
+    if log_index_name := config.get("indices_statistics_log"):
+        index_names.append(str(log_index_name))
+    return tuple(dict.fromkeys(index_names))
+
+
+def delete_managed_indices(es_client, config: Mapping[str, Any]) -> None:
+    """Delete every configured Elasticsearch index created from an index asset."""
+    for index_name in get_managed_index_names(config):
+        if not es_client.indices.exists(index=index_name):
+            continue
+        if es_client.indices.exists_alias(name=index_name):
+            concrete_indices = es_client.indices.get_alias(name=index_name)
+            es_client.indices.delete(index=",".join(concrete_indices))
+        else:
+            es_client.indices.delete(index=index_name)
+        LOGGER.info("Deleted Elasticsearch index %s", index_name)
 
 
 def setup_kibana(_es_client, config) -> None:
@@ -400,15 +756,27 @@ def setup_kibana(_es_client, config) -> None:
     version = status.get("version", {}).get("number", "unknown")
     LOGGER.info("Connected to Kibana %s", version)
 
+    backup_existing_assets(kibana_client, config)
+
     create_data_view(
         kibana_client,
         INDICES_DATA_VIEW_ID,
         config["indices_statistics_index_name"],
     )
+    for asset_name in get_managed_asset_names():
+        if asset_name.startswith(f"{DASHBOARD_ASSET_DIRECTORY}/"):
+            continue
+        import_saved_object_asset(
+            kibana_client,
+            asset_name,
+            overwrite_assets=bool(config.get("overwrite_assets", False)),
+        )
+
     import_dashboard_asset(
         kibana_client,
         TOP_ALIASES_DASHBOARD_ID,
-        "top_aliases_dashboard.ndjson",
+        TOP_ALIASES_DASHBOARD_ASSET,
+        overwrite_assets=bool(config.get("overwrite_assets", False)),
     )
 
     if config["log_hourly"]:
@@ -420,8 +788,20 @@ def setup_kibana(_es_client, config) -> None:
         import_dashboard_asset(
             kibana_client,
             HOURLY_DOCUMENTS_DASHBOARD_ID,
-            "hourly_index_documents_dashboard.ndjson",
+            HOURLY_DOCUMENTS_DASHBOARD_ASSET,
+            overwrite_assets=bool(config.get("overwrite_assets", False)),
         )
+
+
+def delete_all_assets(es_client, config) -> None:
+    """Back up if configured, then remove every Kibana and Elasticsearch asset."""
+    kibana_client = create_kibana_client(config)
+    status = kibana_client.request_json("GET", "/api/status")
+    version = status.get("version", {}).get("number", "unknown")
+    LOGGER.info("Connected to Kibana %s", version)
+    backup_existing_assets(kibana_client, config)
+    delete_managed_assets(kibana_client)
+    delete_managed_indices(get_statistics_elasticsearch_client(es_client, config), config)
 
 
 def setup(es_client, config) -> None:
@@ -434,6 +814,7 @@ SETUP_ENDPOINTS = {
     "setup": (setup, ArgParser.SETUP),
     "setup_elasticsearch": (setup_elasticsearch, ArgParser.SETUP_ELASTICSEARCH),
     "setup_kibana": (setup_kibana, ArgParser.SETUP_KIBANA),
+    "delete_all_assets": (delete_all_assets, ArgParser.SETUP_KIBANA),
 }
 
 
@@ -453,7 +834,12 @@ def main(argv: Sequence[str] | None = None) -> None:
             f"Unsupported setup endpoint {endpoint_name!r}: {valid_endpoints}."
         ) from error
     config = ArgParser(profile, argv=arguments).get_config()
-    run_statistics_script(run_method, config)
+    run_statistics_script(
+        run_method,
+        config,
+        record_run=endpoint_name != "delete_all_assets",
+        module_name="setup",
+    )
 
 
 if __name__ == '__main__':

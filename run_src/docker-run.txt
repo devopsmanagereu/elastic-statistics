@@ -1,9 +1,15 @@
-# From the repository root. The second command dispatches the actions in ACTIONS
-# from run_src/.env in this order: indices_statistics, snapshots_statistics,
-# data_analytics. For example, ACTIONS=is,ss,nolc runs all three.
+# From the repository root. The second command dispatches the modules in MODULES
+# from run_src/.env in this order: indices_statistics, snapshot_statistics,
+# data_analytics. A module without brackets runs its default method; for example,
+# MODULES=indices_statistics,snapshot_statistics,data_analytics[ps].
 
 docker run --rm --env-file ./run_src/.env devopsmanagereu/elastic-statistics:latest setup
 docker run --rm --env-file ./run_src/.env devopsmanagereu/elastic-statistics:latest
+
+# An explicit Docker command runs just that module (using its configured/default methods).
+docker run --rm --env-file ./run_src/.env devopsmanagereu/elastic-statistics:latest indices_statistics
+docker run --rm --env-file ./run_src/.env devopsmanagereu/elastic-statistics:latest snapshot_statistics
+docker run --rm --env-file ./run_src/.env devopsmanagereu/elastic-statistics:latest data_analytics
 
 # with CA
 docker run --rm --env-file ./run_src/.env -v ./ca.crt:/var/run/ca.crt devopsmanagereu/elastic-statistics:latest setup

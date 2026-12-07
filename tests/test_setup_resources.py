@@ -1,6 +1,8 @@
 """Unit tests for the Elasticsearch resource setup helpers."""
 
+from copy import deepcopy
 import json
+from unittest.mock import Mock
 
 import pytest
 
@@ -16,12 +18,18 @@ from setup import (
     TOP_ALIASES_DASHBOARD_ID,
     SINGLE_NODE_INDEX_SETTINGS,
     SNAPSHOT_STATISTICS_MAPPINGS,
+    RUN_LOG_MAPPINGS,
+    create_indices_statistics_index,
     create_hourly_indices_statistics_index,
     create_snapshot_statistics_index,
+    create_indices_statistics_log_index,
+    backup_existing_assets,
     create_data_view,
+    delete_all_assets,
     expected_data_view,
     import_dashboard_asset,
     load_dashboard_asset,
+    mappings_with_index_metadata,
     parse_dashboard_asset,
     setup,
     setup_elasticsearch,
@@ -39,6 +47,7 @@ class IndicesClient:
         self.checked_indices = []
         self.fetched_indices = []
         self.created_indices = []
+        self.mapping_updates = []
 
     def exists(self, *, index: str) -> bool:
         """Record an index existence check and return the configured result."""
@@ -60,6 +69,10 @@ class IndicesClient:
         self.fetched_indices.append(index)
         return {index: self.existing_configuration}
 
+    def put_mapping(self, *, index: str, **mappings) -> None:
+        """Record an additive mapping update for an existing index."""
+        self.mapping_updates.append({"index": index, **mappings})
+
 
 class ElasticsearchClientWithIndices:
     """Expose an indices API stub compatible with the setup helper."""
@@ -75,9 +88,171 @@ class ElasticsearchClientWithIndices:
 def existing_index_configuration(mappings, replicas="0"):
     """Build the portion of a retrieved index response controlled by setup."""
     return {
-        "mappings": mappings,
+        "mappings": deepcopy(mappings),
         "settings": {"index": {"number_of_replicas": replicas}},
     }
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("helper", "name_key", "policy_key"), (
+    (create_indices_statistics_index, "indices_statistics_index_name",
+     "indices_statistics_ilm_policy"),
+    (create_hourly_indices_statistics_index, "indices_statistics_hourly_index_name",
+     "indices_statistics_hourly_ilm_policy"),
+    (create_snapshot_statistics_index, "snapshot_statistics_index_name",
+     "snapshot_statistics_ilm_policy"),
+    (create_indices_statistics_log_index, "indices_statistics_log",
+     "elastic_statistics_log_ilm_policy"),
+))
+def test_ilm_setup_creates_policy_template_and_initial_write_index(
+    helper, name_key, policy_key,
+):
+    """All statistics destinations inherit ILM and mappings after rollover."""
+    client = Mock()
+    client.security.authenticate.return_value = {"username": "elastic"}
+    client.indices.exists_alias.return_value = False
+    client.indices.exists.return_value = False
+    policy = {"policy": {"phases": {
+        "hot": {"min_age": "0ms", "actions": {"rollover": {
+            "max_age": "3m", "max_primary_shard_size": "1mb",
+        }}},
+        "delete": {"min_age": "10m", "actions": {"delete": {
+            "delete_searchable_snapshot": True,
+        }}},
+    }}}
+
+    helper(client, {name_key: "statistics", policy_key: policy})
+
+    client.ilm.put_lifecycle.assert_called_once_with(
+        name="statistics-policy", body=policy,
+    )
+    created = client.indices.create.call_args.kwargs
+    assert created["index"] == "statistics-000001"
+    assert created["aliases"] == {"statistics": {"is_write_index": True}}
+    assert created["settings"] == {
+        **SINGLE_NODE_INDEX_SETTINGS,
+        "index.lifecycle.name": "statistics-policy",
+        "index.lifecycle.rollover_alias": "statistics",
+    }
+    client.indices.put_index_template.assert_called_once_with(
+        name="statistics-template", index_patterns=["statistics-*"],
+        template={"settings": created["settings"], "mappings": created["mappings"]},
+    )
+    call_names = [call[0] for call in client.mock_calls]
+    assert call_names.index("ilm.put_lifecycle") < call_names.index("indices.put_index_template")
+    assert call_names.index("indices.put_index_template") < call_names.index("indices.create")
+
+
+@pytest.mark.unit
+def test_ilm_setup_preserves_write_index_after_rollover():
+    """Repeated setup validates all generations and never re-creates generation one."""
+    client = Mock()
+    client.indices.exists_alias.return_value = True
+    client.indices.get_alias.return_value = {
+        "statistics-000002": {"aliases": {"statistics": {"is_write_index": False}}},
+        "statistics-000003": {"aliases": {"statistics": {"is_write_index": True}}},
+    }
+    configuration = existing_index_configuration(RUN_LOG_MAPPINGS)
+    configuration["settings"]["index"]["lifecycle"] = {
+        "name": "statistics-policy", "rollover_alias": "statistics",
+    }
+    client.indices.get.side_effect = lambda *, index: {index: deepcopy(configuration)}
+
+    for _ in range(2):
+        setup_script.create_or_validate_statistics_index(
+            client, "statistics", RUN_LOG_MAPPINGS,
+            {"policy": {"phases": {"hot": {"actions": {}}}}},
+        )
+
+    client.indices.create.assert_not_called()
+    client.indices.put_alias.assert_not_called()
+    assert [call.kwargs["index"] for call in client.indices.get.call_args_list] == [
+        "statistics-000002", "statistics-000003",
+        "statistics-000002", "statistics-000003",
+    ]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("conflict", ["concrete_index", "missing_write_index", "orphan_index"])
+def test_ilm_setup_rejects_conflicting_existing_resources(conflict):
+    """Existing data is preserved when a write alias cannot be bootstrapped safely."""
+    client = Mock()
+    client.indices.exists_alias.return_value = conflict == "missing_write_index"
+    client.indices.get_alias.return_value = {
+        "statistics-000001": {"aliases": {"statistics": {}}},
+    }
+    client.indices.exists.side_effect = lambda *, index: (
+        index == "statistics" if conflict == "concrete_index"
+        else index == "statistics-000001"
+    )
+
+    with pytest.raises(ConfigurationError):
+        setup_script.create_or_validate_statistics_index(
+            client, "statistics", RUN_LOG_MAPPINGS,
+            {"policy": {"phases": {"hot": {"actions": {}}}}},
+        )
+
+    client.indices.create.assert_not_called()
+    client.indices.delete.assert_not_called()
+
+
+@pytest.mark.unit
+def test_delete_managed_indices_resolves_all_alias_generations():
+    """Elasticsearch requires concrete indices rather than an alias for deletion."""
+    client = Mock()
+    client.indices.exists.side_effect = lambda *, index: index == "statistics"
+    client.indices.exists_alias.return_value = True
+    client.indices.get_alias.return_value = {
+        "statistics-000002": {}, "statistics-000003": {},
+    }
+
+    setup_script.delete_managed_indices(client, {"indices_statistics_index_name": "statistics"})
+
+    client.indices.delete.assert_called_once_with(
+        index="statistics-000002,statistics-000003",
+    )
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "base_mappings", [INDICES_STATISTICS_MAPPINGS, HOURLY_INDICES_STATISTICS_MAPPINGS]
+)
+def test_existing_statistics_index_gains_runtime_application_once(base_mappings):
+    """Upgrade stored application mappings in place and keep setup idempotent."""
+    expected = mappings_with_index_metadata(base_mappings, {})
+    previous = deepcopy(expected)
+    del previous["runtime"]
+    client = ElasticsearchClientWithIndices(
+        exists=True,
+        existing_configuration=existing_index_configuration(previous),
+    )
+
+    setup_script.create_or_validate_index(client, "statistics", expected)
+    setup_script.create_or_validate_index(client, "statistics", expected)
+
+    assert client.indices.created_indices == []
+    assert client.indices.mapping_updates == [
+        {"index": "statistics", "runtime": expected["runtime"]}
+    ]
+    assert client.indices.existing_configuration["mappings"] == expected
+
+
+@pytest.mark.unit
+def test_setup_updates_an_existing_runtime_application():
+    """Apply changed runtime behavior to existing indices without reindexing."""
+    expected = mappings_with_index_metadata(HOURLY_INDICES_STATISTICS_MAPPINGS, {})
+    previous = deepcopy(expected)
+    previous["runtime"]["application"]["script"]["source"] = "emit('custom');"
+    client = ElasticsearchClientWithIndices(
+        exists=True,
+        existing_configuration=existing_index_configuration(previous),
+    )
+
+    setup_script.create_or_validate_index(client, "statistics", expected)
+
+    assert client.indices.mapping_updates == [
+        {"index": "statistics", "runtime": expected["runtime"]}
+    ]
 
 
 @pytest.mark.unit
@@ -95,18 +270,88 @@ def test_create_hourly_index_uses_the_hourly_mapping_when_missing():
     assert client.indices.created_indices == [
         {
             "index": "custom-hourly",
-            "mappings": HOURLY_INDICES_STATISTICS_MAPPINGS,
+            "mappings": mappings_with_index_metadata(
+                HOURLY_INDICES_STATISTICS_MAPPINGS,
+                config,
+            ),
             "settings": SINGLE_NODE_INDEX_SETTINGS,
         }
     ]
-    assert HOURLY_INDICES_STATISTICS_MAPPINGS == {
-        "dynamic": "strict",
-        "properties": {
-            "@timestamp": {"type": "date"},
-            "index_name": {"type": "keyword"},
-            "docs_count": {"type": "long"},
-            "avg_log_size_in_mb": {"type": "double"},
+    assert HOURLY_INDICES_STATISTICS_MAPPINGS["properties"] == {
+        "@timestamp": {"type": "date"},
+        "cluster_uuid": {"type": "keyword"},
+        "index": {"type": "keyword"},
+        "data_stream": {
+            "properties": {
+                "type": {"type": "keyword"},
+                "dataset": {"type": "keyword"},
+                "namespace": {"type": "keyword"},
+            }
         },
+        "docs_count": {"type": "long"},
+        "avg_log_size_in_mb": {"type": "double"},
+    }
+    assert HOURLY_INDICES_STATISTICS_MAPPINGS["runtime"]["application"]["type"] == "keyword"
+
+
+@pytest.mark.unit
+def test_create_hourly_index_adds_configured_metadata_mappings():
+    """Verify configured regular-index metadata fields are keyword fields."""
+    client = ElasticsearchClientWithIndices()
+    config = {
+        "indices_statistics_hourly_index_name": "custom-hourly",
+        "index_metadata_name_prefix": "source_prefix",
+        "index_metadata_name_application": "service",
+        "index_metadata_name_ilmseqnum": "generation",
+    }
+
+    create_hourly_indices_statistics_index(client, config)
+
+    created_mappings = client.indices.created_indices[0]["mappings"]
+    for field_name in (
+        "source_prefix",
+        "service",
+        "generation",
+    ):
+        assert created_mappings["properties"][field_name] == {"type": "keyword"}
+    assert created_mappings["properties"]["ilm_seq_date"] == {
+        "type": "date",
+        "format": "yyyy.MM.dd",
+    }
+    assert created_mappings["properties"]["data_stream"] == {
+        "properties": {
+            "type": {"type": "keyword"},
+            "dataset": {"type": "keyword"},
+            "namespace": {"type": "keyword"},
+        }
+    }
+
+
+@pytest.mark.unit
+def test_create_primary_index_adds_all_index_metadata_mappings():
+    """Verify the primary statistics index stores the same metadata as hourly."""
+    client = ElasticsearchClientWithIndices()
+    config = {"indices_statistics_index_name": "custom-statistics"}
+    client.security = type(
+        "SecurityClient",
+        (), {"authenticate": staticmethod(lambda: {"username": "elastic"})},
+    )()
+
+    create_indices_statistics_index(client, config)
+
+    created_mappings = client.indices.created_indices[0]["mappings"]
+    for field_name in ("prefix", "application", "ilm_seq_num"):
+        assert created_mappings["properties"][field_name] == {"type": "keyword"}
+    assert created_mappings["properties"]["ilm_seq_date"] == {
+        "type": "date",
+        "format": "yyyy.MM.dd",
+    }
+    assert created_mappings["properties"]["data_stream"] == {
+        "properties": {
+            "type": {"type": "keyword"},
+            "dataset": {"type": "keyword"},
+            "namespace": {"type": "keyword"},
+        }
     }
 
 
@@ -116,7 +361,10 @@ def test_create_hourly_index_accepts_an_existing_matching_configuration():
     client = ElasticsearchClientWithIndices(
         exists=True,
         existing_configuration=existing_index_configuration(
-            HOURLY_INDICES_STATISTICS_MAPPINGS
+            mappings_with_index_metadata(
+                HOURLY_INDICES_STATISTICS_MAPPINGS,
+                {"indices_statistics_hourly_index_name": "custom-hourly"},
+            )
         ),
     )
     config = {"indices_statistics_hourly_index_name": "custom-hourly"}
@@ -125,6 +373,89 @@ def test_create_hourly_index_accepts_an_existing_matching_configuration():
 
     assert client.indices.created_indices == []
     assert client.indices.fetched_indices == ["custom-hourly"]
+
+
+@pytest.mark.unit
+def test_create_hourly_index_adds_new_mapping_fields_to_an_existing_index():
+    """Verify safe additive mapping changes support upgrading an hourly index."""
+    previous_mapping = deepcopy(HOURLY_INDICES_STATISTICS_MAPPINGS)
+    previous_mapping.pop("runtime")
+    previous_mapping["properties"] = {
+        name: mapping
+        for name, mapping in HOURLY_INDICES_STATISTICS_MAPPINGS["properties"].items()
+        if name not in {"data_stream", "cluster_uuid"}
+    }
+    client = ElasticsearchClientWithIndices(
+        exists=True,
+        existing_configuration=existing_index_configuration(previous_mapping),
+    )
+
+    create_hourly_indices_statistics_index(
+        client,
+        {"indices_statistics_hourly_index_name": "custom-hourly"},
+    )
+
+    assert client.indices.created_indices == []
+    assert client.indices.mapping_updates == [
+        {
+            "index": "custom-hourly",
+            "runtime": mappings_with_index_metadata(
+                HOURLY_INDICES_STATISTICS_MAPPINGS, {}
+            )["runtime"],
+            "properties": {
+                "cluster_uuid": {"type": "keyword"},
+                "data_stream": {
+                    "properties": {
+                        "type": {"type": "keyword"},
+                        "dataset": {"type": "keyword"},
+                        "namespace": {"type": "keyword"},
+                    }
+                },
+                "prefix": {"type": "keyword"},
+                "application": {"type": "keyword"},
+                "ilm_seq_num": {"type": "keyword"},
+                "ilm_seq_date": {"type": "date", "format": "yyyy.MM.dd"},
+            },
+        }
+    ]
+
+
+@pytest.mark.unit
+def test_create_hourly_index_adds_configured_metadata_fields_to_an_existing_index():
+    """Verify setup upgrades an hourly index with metadata fields safely."""
+    client = ElasticsearchClientWithIndices(
+        exists=True,
+        existing_configuration=existing_index_configuration(
+            HOURLY_INDICES_STATISTICS_MAPPINGS
+        ),
+    )
+
+    create_hourly_indices_statistics_index(
+        client,
+        {
+            "indices_statistics_hourly_index_name": "custom-hourly",
+            "index_metadata_name_prefix": "source_prefix",
+            "index_metadata_name_application": "service",
+            "index_metadata_name_ilmseqnum": "generation",
+            "index_metadata_name_ilmseqdate": "generation_date",
+        },
+    )
+
+    assert client.indices.mapping_updates == [
+        {
+            "index": "custom-hourly",
+            "runtime": mappings_with_index_metadata(
+                HOURLY_INDICES_STATISTICS_MAPPINGS,
+                {"index_metadata_name_application": "service"},
+            )["runtime"],
+            "properties": {
+                "source_prefix": {"type": "keyword"},
+                "service": {"type": "keyword"},
+                "generation": {"type": "keyword"},
+                "generation_date": {"type": "date", "format": "yyyy.MM.dd"},
+            },
+        }
+    ]
 
 
 @pytest.mark.unit
@@ -149,9 +480,47 @@ def test_create_snapshot_statistics_index_uses_the_configured_name():
     assert SNAPSHOT_STATISTICS_MAPPINGS["properties"]["cluster_uuid"] == {
         "type": "keyword"
     }
+    assert SNAPSHOT_STATISTICS_MAPPINGS["properties"]["last_seen"] == {
+        "type": "date"
+    }
+    assert SNAPSHOT_STATISTICS_MAPPINGS["properties"]["state"] == {
+        "type": "keyword"
+    }
+    assert SNAPSHOT_STATISTICS_MAPPINGS["properties"]["total_size_in_bytes"] == {
+        "type": "long"
+    }
+    assert SNAPSHOT_STATISTICS_MAPPINGS["properties"]["index_details"] == {
+        "type": "object",
+        "enabled": False,
+    }
     assert INDICES_STATISTICS_MAPPINGS["properties"]["cluster_uuid"] == {
         "type": "keyword"
     }
+    assert INDICES_STATISTICS_MAPPINGS["properties"]["last_seen"] == {
+        "type": "date"
+    }
+    assert RUN_LOG_MAPPINGS["properties"]["version"] == {"type": "keyword"}
+    assert RUN_LOG_MAPPINGS["properties"]["module"] == {"type": "keyword"}
+    assert RUN_LOG_MAPPINGS["properties"]["@timestamp"] == {"type": "date"}
+
+
+@pytest.mark.unit
+def test_create_run_log_index_only_when_its_name_is_configured():
+    """An unconfigured run log creates no resources."""
+    client = Mock()
+    create_indices_statistics_log_index(client, {})
+    assert client.mock_calls == []
+
+
+@pytest.mark.unit
+def test_run_log_setup_requires_its_configured_ilm_policy():
+    """Never silently create a log index without its lifecycle policy."""
+    client = Mock()
+    with pytest.raises(ConfigurationError, match="ELASTIC_STATISTICS_LOG_ILM_POLICY"):
+        create_indices_statistics_log_index(client, {
+            "indices_statistics_log": "elastic_statistics_log",
+        })
+    assert client.mock_calls == []
 
 
 @pytest.mark.unit
@@ -175,8 +544,8 @@ def test_create_snapshot_statistics_index_accepts_existing_matching_configuratio
 
 
 @pytest.mark.unit
-def test_existing_index_with_different_settings_fails_without_modifying_it():
-    """Verify setup rejects an existing index whose managed setting differs."""
+def test_existing_index_with_different_settings_warns_without_overwriting_it(caplog):
+    """Verify setup warns and preserves an existing incompatible index."""
     # setup (init)
     client = ElasticsearchClientWithIndices(
         exists=True,
@@ -186,15 +555,39 @@ def test_existing_index_with_different_settings_fails_without_modifying_it():
         ),
     )
 
-    # run and validation
-    with pytest.raises(ConfigurationError, match="number_of_replicas"):
-        create_hourly_indices_statistics_index(
-            client,
-            {"indices_statistics_hourly_index_name": "custom-hourly"},
-        )
+    # run
+    create_hourly_indices_statistics_index(
+        client,
+        {"indices_statistics_hourly_index_name": "custom-hourly"},
+    )
 
     # destroy
     assert client.indices.created_indices == []
+    assert "Index already exists and it is different from current version" in caplog.text
+
+
+@pytest.mark.unit
+def test_setup_initializes_run_log_before_other_storage(monkeypatch):
+    """An early setup error can be logged through the correctly initialized alias."""
+    calls = []
+    statistics_client = object()
+    monkeypatch.setattr(
+        setup_script, "create_indices_statistics_log_index",
+        lambda client, config: calls.append(("run-log", client)),
+    )
+
+    def fail_primary_setup(client, config):
+        calls.append(("primary", client))
+        raise ConfigurationError("primary index configuration is invalid")
+
+    monkeypatch.setattr(setup_script, "create_indices_statistics_index", fail_primary_setup)
+    with pytest.raises(ConfigurationError, match="primary index configuration is invalid"):
+        setup_elasticsearch(object(), {
+            "indices_statistics_log": "statistics-runs", "log_hourly": False,
+            STATISTICS_CLIENT_CONFIG_KEY: statistics_client,
+        })
+
+    assert calls == [("run-log", statistics_client), ("primary", statistics_client)]
 
 
 @pytest.mark.unit
@@ -286,8 +679,8 @@ def test_setup_kibana_creates_data_views_and_imports_both_dashboard_assets(monke
     ]
     imported_assets = [call for call in calls if call[0] == "import"]
     assert [call[1] for call in imported_assets] == [
-        "top_aliases_dashboard.ndjson",
-        "hourly_index_documents_dashboard.ndjson",
+        "dashboard/top_aliases_dashboard.ndjson",
+        "dashboard/hourly_index_documents_dashboard.ndjson",
     ]
     assert b"elastic-statistics-top-aliases" in imported_assets[0][2]
     assert b"elastic-statistics-hourly-index-documents" in imported_assets[1][2]
@@ -341,7 +734,7 @@ def test_setup_kibana_skips_hourly_resources_when_disabled(monkeypatch):
             {"data_view": expected_data_view(INDICES_DATA_VIEW_ID, "custom-statistics")},
         )
     ]
-    assert ("import", "top_aliases_dashboard.ndjson", None) in calls
+    assert ("import", "dashboard/top_aliases_dashboard.ndjson", None) in calls
     assert all(HOURLY_DATA_VIEW_ID not in call[1] for call in calls if len(call) > 1)
     assert ("import", "hourly_index_documents_dashboard.ndjson", None) not in calls
 
@@ -374,8 +767,8 @@ def test_create_data_view_accepts_a_matching_existing_object():
 
 
 @pytest.mark.unit
-def test_create_data_view_rejects_a_mismatched_existing_object():
-    """Verify setup fails instead of overwriting an incompatible data view."""
+def test_create_data_view_warns_for_a_mismatched_existing_object(caplog):
+    """Verify setup preserves an incompatible data view and reports a warning."""
     # setup (init)
     existing = expected_data_view(INDICES_DATA_VIEW_ID, "other-index")
 
@@ -385,11 +778,11 @@ def test_create_data_view_rejects_a_mismatched_existing_object():
         def request_json(self, _method, _path, _body=None):
             return {"data_view": existing}
 
-    # run and validation
-    with pytest.raises(ConfigurationError, match="Existing Kibana data view"):
-        create_data_view(KibanaClient(), INDICES_DATA_VIEW_ID, "indices_statistics")
+    # run
+    create_data_view(KibanaClient(), INDICES_DATA_VIEW_ID, "indices_statistics")
 
     # destroy
+    assert "Data view already exists and it is different from current version" in caplog.text
 
 
 @pytest.mark.unit
@@ -429,8 +822,8 @@ def test_import_dashboard_asset_accepts_matching_existing_objects():
 
 
 @pytest.mark.unit
-def test_import_dashboard_asset_rejects_a_mismatched_existing_object():
-    """Verify setup fails instead of overwriting an incompatible dashboard."""
+def test_import_dashboard_asset_warns_for_a_mismatched_existing_object(caplog):
+    """Verify setup preserves an incompatible dashboard and reports a warning."""
     # setup (init)
     saved_objects = parse_dashboard_asset("top_aliases_dashboard.ndjson")
     objects_by_path = {
@@ -454,15 +847,238 @@ def test_import_dashboard_asset_rejects_a_mismatched_existing_object():
         def import_saved_objects(self, _asset_name, _asset_contents):
             pytest.fail("Setup must not overwrite an incompatible dashboard.")
 
-    # run and validation
-    with pytest.raises(ConfigurationError, match="Existing Kibana saved object"):
-        import_dashboard_asset(
-            KibanaClient(),
-            TOP_ALIASES_DASHBOARD_ID,
-            "top_aliases_dashboard.ndjson",
-        )
+    # run
+    import_dashboard_asset(
+        KibanaClient(),
+        TOP_ALIASES_DASHBOARD_ID,
+        "top_aliases_dashboard.ndjson",
+    )
 
     # destroy
+    assert "Dashboard already exists and it is different from current version" in caplog.text
+
+
+@pytest.mark.unit
+def test_import_dashboard_asset_overwrites_a_mismatched_existing_object():
+    """Verify asset replacement is opt-in and uses Kibana's overwrite mode."""
+    saved_objects = parse_dashboard_asset("top_aliases_dashboard.ndjson")
+    objects_by_path = {
+        f"/api/saved_objects/{saved_object['type']}/{saved_object['id']}": {
+            "attributes": dict(saved_object["attributes"]),
+            "references": saved_object.get("references", []),
+        }
+        for saved_object in saved_objects
+    }
+    first_object_path = next(iter(objects_by_path))
+    objects_by_path[first_object_path]["attributes"]["title"] = "Changed title"
+    imported_assets = []
+
+    class KibanaClient:
+        """Return a changed object and record the requested replacement."""
+
+        def request_json(self, method, path, body=None):
+            """Return the existing saved object selected by the setup helper."""
+            assert (method, body) == ("GET", None)
+            return objects_by_path[path]
+
+        def import_saved_objects(self, asset_name, _asset_contents, *, overwrite=False):
+            """Record whether Kibana was instructed to replace the asset."""
+            imported_assets.append((asset_name, overwrite))
+
+    import_dashboard_asset(
+        KibanaClient(),
+        TOP_ALIASES_DASHBOARD_ID,
+        "dashboard/top_aliases_dashboard.ndjson",
+        overwrite_assets=True,
+    )
+
+    assert imported_assets == [("dashboard/top_aliases_dashboard.ndjson", True)]
+
+
+@pytest.mark.unit
+def test_setup_kibana_imports_future_search_and_visualization_assets(tmp_path, monkeypatch):
+    """Verify archives added to the dedicated asset folders are installed as well."""
+    managed_assets = tmp_path / "assets"
+    for category, object_type in (("search", "search"), ("visualization", "visualization")):
+        category_directory = managed_assets / category
+        category_directory.mkdir(parents=True)
+        (category_directory / f"{category}.ndjson").write_text(
+            f'{{"type":"{object_type}","id":"managed-{category}"}}\n'
+        )
+    imported_assets = []
+
+    class KibanaClient:
+        """Report all managed resources as absent and record asset imports."""
+
+        def request_json(self, method, path, body=None):
+            """Return Kibana status and absence responses needed by setup."""
+            if path == "/api/status":
+                return {"version": {"number": "9.9.9"}}
+            if method == "GET" and (
+                path.startswith("/api/data_views/data_view/")
+                or path.startswith("/api/saved_objects/")
+            ):
+                raise KibanaRequestError("Not found", status_code=404)
+            if path == "/api/data_views":
+                return {"data_view": []}
+            return {}
+
+        def import_saved_objects(self, asset_name, _asset_contents):
+            """Record the archive Kibana would import."""
+            imported_assets.append(asset_name)
+
+    monkeypatch.setattr(setup_script, "ASSETS_DIRECTORY", managed_assets)
+    monkeypatch.setattr("setup.create_kibana_client", lambda _: KibanaClient())
+    monkeypatch.setattr(setup_script, "import_dashboard_asset", lambda *_args, **_kwargs: None)
+
+    setup_kibana(
+        object(),
+        {
+            "indices_statistics_index_name": "custom-statistics",
+            "indices_statistics_hourly_index_name": "custom-hourly",
+            "log_hourly": False,
+        },
+    )
+
+    assert imported_assets == ["search/search.ndjson", "visualization/visualization.ndjson"]
+
+
+@pytest.mark.unit
+def test_backup_existing_assets_exports_saved_objects_to_versioned_directory(
+    tmp_path, monkeypatch
+):
+    """Verify configured backups export the managed saved objects before setup."""
+    managed_assets = tmp_path / "assets"
+    dashboard_directory = managed_assets / "dashboard"
+    dashboard_directory.mkdir(parents=True)
+    (dashboard_directory / "dashboard.ndjson").write_text(
+        '{"type":"dashboard","id":"managed-dashboard","attributes":{}}\n'
+    )
+    backup_root = tmp_path / "backup-root"
+    backup_root.mkdir()
+    exported_objects = []
+
+    class KibanaClient:
+        """Expose an existing managed dashboard through the Kibana API."""
+
+        def request_json(self, method, path, body=None):
+            """Return a saved object and report managed data views as absent."""
+            assert body is None
+            if path.startswith("/api/data_views/"):
+                raise KibanaRequestError("Not found", status_code=404)
+            assert (method, path) == (
+                "GET",
+                "/api/saved_objects/dashboard/managed-dashboard",
+            )
+            return {"attributes": {}}
+
+        def export_saved_objects(self, objects):
+            """Return a small exported archive for the requested saved object."""
+            exported_objects.append(objects)
+            return b'{"type":"dashboard","id":"managed-dashboard"}\n'
+
+    monkeypatch.setattr(setup_script, "ASSETS_DIRECTORY", managed_assets)
+    monkeypatch.setattr(setup_script, "get_application_version", lambda: "9.9.9")
+
+    backup_directory = backup_existing_assets(
+        KibanaClient(), {"backup_assets": str(backup_root)}
+    )
+
+    assert backup_directory.parent == backup_root
+    timestamp, separator, version = backup_directory.name.partition(
+        "_backup_before_version_"
+    )
+    assert separator == "_backup_before_version_"
+    assert timestamp.isdigit() and len(timestamp) == 14
+    assert version == "9.9.9"
+    assert exported_objects == [[{"type": "dashboard", "id": "managed-dashboard"}]]
+    assert (
+        backup_directory / "dashboard" / "dashboard.ndjson"
+    ).read_bytes() == b'{"type":"dashboard","id":"managed-dashboard"}\n'
+
+
+@pytest.mark.unit
+def test_delete_all_assets_removes_only_managed_objects_data_views_and_indices(
+    tmp_path, monkeypatch
+):
+    """Verify the destructive endpoint targets only application-owned assets."""
+    managed_assets = tmp_path / "assets"
+    dashboard_directory = managed_assets / "dashboard"
+    dashboard_directory.mkdir(parents=True)
+    (dashboard_directory / "dashboard.ndjson").write_text(
+        "\n".join(
+            (
+                '{"type":"visualization","id":"managed-visualization"}',
+                '{"type":"dashboard","id":"managed-dashboard"}',
+                "",
+            )
+        )
+    )
+    calls = []
+    deleted_indices = []
+
+    class KibanaClient:
+        """Record the destructive calls sent by the managed-assets endpoint."""
+
+        def request_json(self, method, path, body=None):
+            """Return a status response and record all deletion requests."""
+            calls.append((method, path, body))
+            if path == "/api/status":
+                return {"version": {"number": "9.9.9"}}
+            return {}
+
+    class StatisticsIndices:
+        """Expose the index deletion API used by the destructive endpoint."""
+
+        def exists(self, *, index):
+            """Report each configured application index as present."""
+            return True
+
+        def exists_alias(self, *, name):
+            """Represent the legacy plain-index setup."""
+            return False
+
+        def delete(self, *, index):
+            """Record the application index selected for removal."""
+            deleted_indices.append(index)
+
+    class StatisticsClient:
+        """Provide the statistics storage index API to the setup helper."""
+
+        def __init__(self):
+            """Initialize the recorded index API."""
+            self.indices = StatisticsIndices()
+
+    monkeypatch.setattr(setup_script, "ASSETS_DIRECTORY", managed_assets)
+    monkeypatch.setattr("setup.create_kibana_client", lambda _: KibanaClient())
+    monkeypatch.setattr(
+        "setup.get_statistics_elasticsearch_client", lambda *_: StatisticsClient()
+    )
+
+    delete_all_assets(
+        object(),
+        {
+            "backup_assets": False,
+            "indices_statistics_index_name": "statistics",
+            "indices_statistics_hourly_index_name": "statistics-hourly",
+            "snapshot_statistics_index_name": "snapshots",
+            "indices_statistics_log": "statistics-run-log",
+        },
+    )
+
+    assert calls == [
+        ("GET", "/api/status", None),
+        ("DELETE", "/api/saved_objects/dashboard/managed-dashboard", None),
+        ("DELETE", "/api/saved_objects/visualization/managed-visualization", None),
+        ("DELETE", f"/api/data_views/data_view/{INDICES_DATA_VIEW_ID}", None),
+        ("DELETE", f"/api/data_views/data_view/{HOURLY_DATA_VIEW_ID}", None),
+    ]
+    assert deleted_indices == [
+        "statistics",
+        "statistics-hourly",
+        "snapshots",
+        "statistics-run-log",
+    ]
 
 
 @pytest.mark.unit
@@ -551,9 +1167,9 @@ def test_setup_main_selects_the_standalone_kibana_endpoint(monkeypatch):
             """Return the predefined configuration map."""
             return expected_config
 
-    def run(method, config):
+    def run(method, config, **kwargs):
         """Record the setup method given to the shared runner."""
-        runner_calls.append((method, config))
+        runner_calls.append((method, config, kwargs))
 
     monkeypatch.setattr(setup_script, "ArgParser", Parser)
     monkeypatch.setattr(setup_script, "run_statistics_script", run)
@@ -564,5 +1180,42 @@ def test_setup_main_selects_the_standalone_kibana_endpoint(monkeypatch):
         (setup_script.SETUP_ENDPOINTS["setup_kibana"][1], ["--log-level", "DEBUG"])
     ]
     assert runner_calls == [
-        (setup_script.setup_kibana, expected_config)
+        (
+            setup_script.setup_kibana,
+            expected_config,
+            {"record_run": True, "module_name": "setup"},
+        )
+    ]
+
+
+@pytest.mark.unit
+def test_delete_all_assets_main_disables_run_logging(monkeypatch):
+    """Verify deleting the log index cannot recreate a final run-log document."""
+    runner_calls = []
+
+    class Parser:
+        """Provide a minimal configuration without reading the environment."""
+
+        def __init__(self, _profile, argv):
+            """Accept the arguments selected by the entry point."""
+
+        def get_config(self):
+            """Return the configuration consumed by the runner."""
+            return {"indices_statistics_log": "statistics-run-log"}
+
+    def run(method, config, **kwargs):
+        """Record the runner options selected for destructive cleanup."""
+        runner_calls.append((method, config, kwargs))
+
+    monkeypatch.setattr(setup_script, "ArgParser", Parser)
+    monkeypatch.setattr(setup_script, "run_statistics_script", run)
+
+    setup_script.main(["delete_all_assets"])
+
+    assert runner_calls == [
+        (
+            setup_script.delete_all_assets,
+            {"indices_statistics_log": "statistics-run-log"},
+            {"record_run": False, "module_name": "setup"},
+        )
     ]

@@ -3,6 +3,7 @@
 from collections.abc import Collection
 from collections.abc import Mapping
 import json
+import logging
 from pathlib import Path
 
 import pytest
@@ -28,6 +29,8 @@ RESOURCE_TYPES = (
     "snapshots",
 )
 CREATED_RESOURCES: dict[str, dict[str, set[str]]] = {}
+RESOURCE_CLUSTER_UUID: str | None = None
+LOGGER = logging.getLogger(__name__)
 
 
 def get_e2e_config(profile: str, argv: list[str] | None = None) -> dict:
@@ -46,11 +49,16 @@ def _empty_resource_groups() -> dict[str, set[str]]:
 
 def _load_created_resources() -> None:
     """Load the on-disk registry so standalone e2e runs share their state."""
+    global RESOURCE_CLUSTER_UUID
+    CREATED_RESOURCES.clear()
+    RESOURCE_CLUSTER_UUID = None
     if not RESOURCE_CATALOG_PATH.exists():
         return
 
     persisted_resources = json.loads(RESOURCE_CATALOG_PATH.read_text())
-    CREATED_RESOURCES.clear()
+    if "cluster_uuid" in persisted_resources and "resources" in persisted_resources:
+        RESOURCE_CLUSTER_UUID = persisted_resources["cluster_uuid"]
+        persisted_resources = persisted_resources["resources"]
     for origin_test, resources in persisted_resources.items():
         resource_groups = _empty_resource_groups()
         for resource_type, names in resources.items():
@@ -70,8 +78,32 @@ def _save_created_resources() -> None:
         for origin_test, resources in CREATED_RESOURCES.items()
     }
     RESOURCE_CATALOG_PATH.write_text(
-        json.dumps(serialized_resources, indent=2, sort_keys=True) + "\n"
+        json.dumps(
+            {"cluster_uuid": RESOURCE_CLUSTER_UUID, "resources": serialized_resources},
+            indent=2,
+            sort_keys=True,
+        ) + "\n"
     )
+
+
+def initialize_resource_registry(cluster_uuid: str) -> None:
+    """Keep prerequisites only when they were recorded for this exact cluster."""
+    global RESOURCE_CLUSTER_UUID
+    if not cluster_uuid:
+        raise ConfigurationError("Elasticsearch did not return a cluster_uuid.")
+    _load_created_resources()
+    if RESOURCE_CLUSTER_UUID == cluster_uuid:
+        return
+    if CREATED_RESOURCES:
+        LOGGER.warning(
+            "Discarding the local e2e resource registry for cluster %s; "
+            "the current cluster is %s. Elasticsearch resources are unchanged.",
+            RESOURCE_CLUSTER_UUID or "unknown (legacy registry)",
+            cluster_uuid,
+        )
+    CREATED_RESOURCES.clear()
+    RESOURCE_CLUSTER_UUID = cluster_uuid
+    _save_created_resources()
 
 
 def register_resources(
@@ -219,11 +251,12 @@ def es_client():
     try:
         config = get_e2e_config(ArgParser.INDICES_STATISTICS)
         client = create_elasticsearch_client(get_elasticsearch_settings(config))
-        client.options(
+        info = client.options(
             request_timeout=5,
             max_retries=0,
             retry_on_timeout=False,
         ).info()
     except (ConfigurationError, exceptions.ConnectionError) as error:
         pytest.skip(f"Elasticsearch is required for e2e tests: {error}")
+    initialize_resource_registry(info.get("cluster_uuid"))
     return client

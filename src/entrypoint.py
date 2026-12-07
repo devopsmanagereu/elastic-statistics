@@ -1,0 +1,83 @@
+"""Dispatch configured modules to their command-line programs."""
+
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+import subprocess
+import sys
+
+from action_registry import DATA_ANALYTICS_MODULE
+from action_registry import INDICES_STATISTICS_MODULE
+from action_registry import SETUP_MODULE
+from action_registry import SNAPSHOT_STATISTICS_MODULE
+from action_registry import STATISTICS_MODULES
+from action_registry import UPGRADES_MODULE
+from arg_parser import ArgParser
+from common import ConfigurationError
+
+
+SOURCE_DIRECTORY = Path(__file__).resolve().parent
+MODULE_SCRIPTS = {
+    INDICES_STATISTICS_MODULE: "indices_statistics.py",
+    SNAPSHOT_STATISTICS_MODULE: "snapshots_statistics.py",
+    DATA_ANALYTICS_MODULE: "data_analytics.py",
+    SETUP_MODULE: "setup.py",
+    UPGRADES_MODULE: "upgrades.py",
+}
+SETUP_ENDPOINTS = frozenset(
+    ("setup", "setup_elasticsearch", "setup_kibana", "delete_all_assets")
+)
+
+
+def get_runner_scripts(modules: Mapping[str, object]) -> tuple[str, ...]:
+    """Return selected statistics-module scripts in their required order."""
+    return tuple(
+        MODULE_SCRIPTS[module_name]
+        for module_name in STATISTICS_MODULES
+        if module_name in modules
+    )
+
+
+def run_script(script_name: str, arguments: Sequence[str]) -> None:
+    """Run one source script with the arguments supplied to the entrypoint."""
+    subprocess.run(
+        [sys.executable, str(SOURCE_DIRECTORY / script_name), *arguments],
+        check=True,
+    )
+
+
+def run_explicit_module(module_name: str, arguments: Sequence[str]) -> int:
+    """Run one module selected as the first Docker command argument."""
+    if module_name == "setup":
+        run_script(MODULE_SCRIPTS[SETUP_MODULE], arguments)
+        return 0
+    if module_name in {"setup_elasticsearch", "setup_kibana", "delete_all_assets"}:
+        run_script(MODULE_SCRIPTS[SETUP_MODULE], (module_name, *arguments))
+        return 0
+    run_script(MODULE_SCRIPTS[module_name], arguments)
+    return 0
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Run an explicit module or every statistics module selected by ``MODULES``."""
+    arguments = list(sys.argv[1:] if argv is None else argv)
+    if arguments[:1] and arguments[0] in {
+        *STATISTICS_MODULES,
+        *SETUP_ENDPOINTS,
+        UPGRADES_MODULE,
+    }:
+        return run_explicit_module(arguments[0], arguments[1:])
+
+    config = ArgParser(ArgParser.INDICES_STATISTICS, argv=arguments).get_config()
+    special_modules = {SETUP_MODULE, UPGRADES_MODULE}.intersection(config["modules"])
+    if special_modules:
+        raise ConfigurationError(
+            "Run setup or upgrades explicitly, for example: "
+            f"entrypoint.py {sorted(special_modules)[0]}."
+        )
+    for script_name in get_runner_scripts(config["modules"]):
+        run_script(script_name, arguments)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
