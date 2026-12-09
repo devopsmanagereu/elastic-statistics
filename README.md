@@ -39,8 +39,11 @@ UUID. A new cluster invalidates old prerequisite references automatically;
 standalone scenarios keep sharing the registry within the same cluster.
 
 ## Running on localhost
+
+Use Python 3.15 and uv. uv reads `.python-version` and installs the project dependencies.
+
 ```bash
-uv run python indices_statistics.py
+uv run python src/indices_statistics.py
 ```
 
 ## Build
@@ -224,7 +227,7 @@ S3_REPOSITORY_PASSWORD=minio-secret-key
 S3_REPOSITORY_ENDPOINT=http://minio:9000
 
 # Command-line overrides
-uv run python indices_statistics.py --host https://localhost --port 9200 \
+uv run python src/indices_statistics.py --host https://localhost --port 9200 \
   --username username --password password --log-level INFO \
   --statistics-host https://statistics.example.internal \
   --statistics-port 9243 \
