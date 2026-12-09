@@ -114,9 +114,13 @@ class KibanaSettings:
 
     @property
     def url(self) -> str:
-        """Return the configured HTTP(S) Kibana endpoint."""
+        """Return the configured HTTP(S) Kibana endpoint with its base path."""
         LOGGER.debug("Running KibanaSettings.url")
-        return f"{self.host}:{self.port}"
+        endpoint = urlsplit(self.host)
+        return endpoint._replace(
+            netloc=f"{endpoint.netloc}:{self.port}",
+            path=endpoint.path.rstrip("/"),
+        ).geturl()
 
 
 class KibanaClient:
@@ -262,7 +266,7 @@ class KibanaClient:
 
 
 def normalize_http_host(value: str) -> str:
-    """Validate and normalize an HTTP(S) host value without a port or path."""
+    """Validate an HTTP(S) host with an optional base path and a separate port."""
     LOGGER.debug("Running normalize_http_host")
     host = value.strip().rstrip("/")
     parsed_host = urlsplit(host)
@@ -274,13 +278,12 @@ def normalize_http_host(value: str) -> str:
     if (
         parsed_host.username
         or parsed_host.password
-        #or parsed_host.path # can be configured
         or parsed_host.query
         or parsed_host.fragment
     ):
         raise ConfigurationError(
-            "Host values may contain only the HTTP(S) scheme and hostname; "
-            "configure the port separately."
+            "Host values may contain only the HTTP(S) scheme, hostname, and an "
+            "optional base path. Configure the port separately."
         )
     try:
         if parsed_host.port is not None:

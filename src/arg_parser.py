@@ -431,7 +431,7 @@ class ArgParser:
             key="indices_statistics_kibana_host",
             environment_variable="INDICES_STATISTICS_KIBANA_HOST",
             flags=("--statistics-kibana-host",),
-            help_text="Kibana host for the statistics storage environment.",
+            help_text="Kibana URL for statistics storage, optionally including a base path.",
             required_when=always_required,
             required_description="Kibana setup was selected",
             converter=normalize_http_host,

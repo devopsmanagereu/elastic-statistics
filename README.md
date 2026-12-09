@@ -75,7 +75,10 @@ uv run python src/setup.py delete_all_assets
 `setup_elasticsearch` does not create S3 snapshot repositories; those are
 managed by the Elasticsearch administrator. The full setup and
 `setup_kibana` require `INDICES_STATISTICS_KIBANA_HOST` and
-`INDICES_STATISTICS_KIBANA_PORT`.
+`INDICES_STATISTICS_KIBANA_PORT`. For Kibana served at
+`https://kibana.example.com/kibana`, set
+`INDICES_STATISTICS_KIBANA_HOST=https://kibana.example.com/kibana` and
+`INDICES_STATISTICS_KIBANA_PORT=443`.
 
 Kibana setup creates a data view for `INDICES_STATISTICS_INDEX_NAME` and
 imports the Top 10 aliases dashboard from
