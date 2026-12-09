@@ -5,11 +5,16 @@ from abc import abstractmethod
 from dataclasses import asdict
 from dataclasses import dataclass
 from datetime import UTC, datetime
+import logging
 from typing import Any
+
+
+LOGGER = logging.getLogger(__name__)
 
 
 def normalize_datetime_to_utc(value: datetime) -> datetime:
     """Return a datetime expressed in UTC, treating naive values as UTC."""
+    LOGGER.debug("Running normalize_datetime_to_utc")
     if value.tzinfo is None:
         return value.replace(tzinfo=UTC)
     return value.astimezone(UTC)
@@ -17,6 +22,7 @@ def normalize_datetime_to_utc(value: datetime) -> datetime:
 
 def format_datetime_as_utc(value: datetime) -> str:
     """Format a datetime as a UTC ISO 8601 timestamp, preserving milliseconds."""
+    LOGGER.debug("Running format_datetime_as_utc")
     utc_value = normalize_datetime_to_utc(value)
     timestamp = utc_value.strftime("%Y-%m-%dT%H:%M:%S")
     if utc_value.microsecond:
@@ -37,9 +43,11 @@ class BaseStatistics(ABC):
     @abstractmethod
     def document_id(self) -> str:
         """Return the stable identifier used when indexing this document."""
+        LOGGER.debug("Running BaseStatistics.document_id")
 
     def to_document(self) -> dict[str, Any]:
         """Convert this statistics instance to an Elasticsearch document."""
+        LOGGER.debug("Running BaseStatistics.to_document")
         document = {}
         for key, value in asdict(self).items():
             if value is None:

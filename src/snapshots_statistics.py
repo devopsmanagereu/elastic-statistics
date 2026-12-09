@@ -26,11 +26,13 @@ LOGGER = logging.getLogger(__name__)
 
 def get_default_methods() -> tuple[str, ...]:
     """Return the methods executed when this module has no explicit selection."""
+    LOGGER.debug("Running get_default_methods")
     return ("ss",)
 
 
 def parse_snapshot_datetime(value: str | None) -> datetime | None:
     """Parse an Elasticsearch snapshot timestamp when it is present."""
+    LOGGER.debug("Running parse_snapshot_datetime")
     if value is None:
         return None
     return normalize_datetime_to_utc(
@@ -40,6 +42,7 @@ def parse_snapshot_datetime(value: str | None) -> datetime | None:
 
 def get_snapshot_index_details(snapshot: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
     """Return normalized per-index details included in a snapshot API response."""
+    LOGGER.debug("Running get_snapshot_index_details")
     raw_index_details = snapshot.get("index_details", {})
     if not isinstance(raw_index_details, Mapping):
         return {}
@@ -52,6 +55,7 @@ def get_snapshot_index_details(snapshot: Mapping[str, Any]) -> dict[str, dict[st
 
 def get_total_size_in_bytes(index_details: Mapping[str, Mapping[str, Any]]) -> int:
     """Return the logical snapshot size by summing reported index sizes."""
+    LOGGER.debug("Running get_total_size_in_bytes")
     total_size = 0
     for details in index_details.values():
         try:
@@ -65,6 +69,7 @@ def collect_snapshot_statistics(
     es_client, config, statistics_es_client=None, existing_documents=()
 ) -> list[SnapshotStatistics]:
     """Collect every configured repository snapshot and bulk store seen documents."""
+    LOGGER.debug("Running collect_snapshot_statistics")
     repository_names = config["s3_repository_name"]
     target_index = config["snapshot_statistics_index_name"]
     if statistics_es_client is None:
@@ -142,6 +147,7 @@ def mark_missing_snapshots_as_deleted(
     config=None,
 ) -> None:
     """Mark stored snapshots absent from this collection run as ``deleted``."""
+    LOGGER.debug("Running mark_missing_snapshots_as_deleted")
     observed_document_ids = {
         statistics.document_id for statistics in observed_statistics
     }
@@ -166,6 +172,7 @@ def mark_missing_snapshots_as_deleted(
 
 def run_snapshot_statistics(es_client, config) -> None:
     """Execute snapshot-statistics methods selected by the configuration."""
+    LOGGER.debug("Running run_snapshot_statistics")
     target_index = config["snapshot_statistics_index_name"]
     statistics_es_client = get_statistics_elasticsearch_client(es_client, config)
     if not ensure_index_exists(statistics_es_client, target_index):
@@ -197,6 +204,7 @@ def run_snapshot_statistics(es_client, config) -> None:
 
 def main():
     """Run the snapshot statistics command-line program."""
+    LOGGER.debug("Running main")
     config = ArgParser(ArgParser.INDICES_STATISTICS).get_config()
     run_statistics_script(
         run_snapshot_statistics,

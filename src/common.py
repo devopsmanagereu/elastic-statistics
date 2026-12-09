@@ -29,6 +29,8 @@ from RunLog import RunLog
 from upgrades import get_upgrade_scripts
 from upgrades import version_key
 
+LOGGER = logging.getLogger(__name__)
+
 Config = Mapping[str, Any]
 RunMethod = Callable[[elasticsearch9.Elasticsearch, Config], None]
 STATISTICS_CLIENT_CONFIG_KEY = "_statistics_elasticsearch_client"
@@ -44,6 +46,7 @@ PROJECT_FILE = Path(__file__).resolve().parent.parent / "pyproject.toml"
 
 def parse_name_patterns(value: str | Sequence[str] | None) -> tuple[str, ...]:
     """Return non-empty comma-separated wildcard patterns as an ordered tuple."""
+    LOGGER.debug("Running parse_name_patterns")
     if value is None:
         return ()
     values = value.split(",") if isinstance(value, str) else value
@@ -56,6 +59,7 @@ def is_name_selected(
     ignored_patterns: str | Sequence[str] | None = (),
 ) -> bool:
     """Return whether a name matches an included pattern and no ignored pattern."""
+    LOGGER.debug("Running is_name_selected")
     included = parse_name_patterns(included_patterns)
     ignored = parse_name_patterns(ignored_patterns)
     return bool(included) and any(
@@ -76,11 +80,13 @@ class ElasticsearchSettings:
     @property
     def url(self) -> str:
         """Return the configured HTTP(S) host with its Elasticsearch port."""
+        LOGGER.debug("Running ElasticsearchSettings.url")
         return f"{self.host}:{self.port}"
 
     @property
     def basic_auth(self) -> tuple[str, str]:
         """Return the credentials in the format required by the Elasticsearch client."""
+        LOGGER.debug("Running ElasticsearchSettings.basic_auth")
         return self.username, self.password
 
 
@@ -93,6 +99,7 @@ class KibanaRequestError(RuntimeError):
 
     def __init__(self, message: str, *, status_code: int | None = None) -> None:
         """Initialize the error with an optional HTTP status code."""
+        LOGGER.debug("Running KibanaRequestError.__init__")
         super().__init__(message)
         self.status_code = status_code
 
@@ -108,6 +115,7 @@ class KibanaSettings:
     @property
     def url(self) -> str:
         """Return the configured HTTP(S) Kibana endpoint."""
+        LOGGER.debug("Running KibanaSettings.url")
         return f"{self.host}:{self.port}"
 
 
@@ -120,6 +128,7 @@ class KibanaClient:
         basic_auth: tuple[str, str],
     ) -> None:
         """Initialize a client with TLS verification and basic authentication."""
+        LOGGER.debug("Running KibanaClient.__init__")
         self.url = settings.url
         encoded_auth = b64encode(":".join(basic_auth).encode("utf-8")).decode("ascii")
         self.headers = {
@@ -140,6 +149,7 @@ class KibanaClient:
         body: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Send a JSON request and return the decoded Kibana response body."""
+        LOGGER.debug("Running KibanaClient.request_json")
         payload = json.dumps(body).encode("utf-8") if body is not None else None
         response_body = self._request(
             method,
@@ -164,6 +174,7 @@ class KibanaClient:
         overwrite: bool = False,
     ) -> dict[str, Any]:
         """Import one NDJSON saved-object archive, optionally replacing its objects."""
+        LOGGER.debug("Running KibanaClient.import_saved_objects")
         boundary = "----elastic-statistics-dashboard-import"
         payload = b"".join(
             (
@@ -199,6 +210,7 @@ class KibanaClient:
 
     def export_saved_objects(self, objects: Sequence[Mapping[str, str]]) -> bytes:
         """Export the requested saved objects as an NDJSON archive for a backup."""
+        LOGGER.debug("Running KibanaClient.export_saved_objects")
         payload = json.dumps(
             {"objects": list(objects), "includeReferencesDeep": True}
         ).encode("utf-8")
@@ -217,6 +229,7 @@ class KibanaClient:
         content_type: str | None = None,
     ) -> bytes:
         """Perform one request and return its raw response body."""
+        LOGGER.debug("Running KibanaClient._request")
         request_headers = dict(self.headers)
         if content_type is not None:
             request_headers["Content-Type"] = content_type
@@ -250,6 +263,7 @@ class KibanaClient:
 
 def normalize_http_host(value: str) -> str:
     """Validate and normalize an HTTP(S) host value without a port or path."""
+    LOGGER.debug("Running normalize_http_host")
     host = value.strip().rstrip("/")
     parsed_host = urlsplit(host)
     if parsed_host.scheme not in {"http", "https"} or not parsed_host.netloc:
@@ -260,7 +274,7 @@ def normalize_http_host(value: str) -> str:
     if (
         parsed_host.username
         or parsed_host.password
-        or parsed_host.path
+        #or parsed_host.path # can be configured
         or parsed_host.query
         or parsed_host.fragment
     ):
@@ -281,6 +295,7 @@ def normalize_http_host(value: str) -> str:
 
 def parse_ca_certs(value: str | Sequence[str] | None) -> tuple[str, ...]:
     """Parse comma-separated CA certificate paths into an immutable sequence."""
+    LOGGER.debug("Running parse_ca_certs")
     if value is None:
         return ()
     raw_paths = value.split(",") if isinstance(value, str) else value
@@ -289,6 +304,7 @@ def parse_ca_certs(value: str | Sequence[str] | None) -> tuple[str, ...]:
 
 def create_ssl_context(ca_certs: Sequence[str]) -> ssl.SSLContext | None:
     """Build a TLS context that trusts system roots and every configured CA file."""
+    LOGGER.debug("Running create_ssl_context")
     if not ca_certs:
         return None
 
@@ -310,6 +326,7 @@ def create_ssl_context(ca_certs: Sequence[str]) -> ssl.SSLContext | None:
 
 def get_elasticsearch_settings(config: Config) -> ElasticsearchSettings:
     """Build validated source-cluster settings from a parsed configuration map."""
+    LOGGER.debug("Running get_elasticsearch_settings")
     username = config.get("elastic_username")
     password = config.get("elastic_password")
     if not username or not password:
@@ -328,6 +345,7 @@ def get_elasticsearch_settings(config: Config) -> ElasticsearchSettings:
 
 def get_statistics_elasticsearch_settings(config: Config) -> ElasticsearchSettings:
     """Build validated settings for the cluster that stores statistics documents."""
+    LOGGER.debug("Running get_statistics_elasticsearch_settings")
     username = config.get("indices_statistics_elastic_username") or config.get(
         "elastic_username"
     )
@@ -356,6 +374,7 @@ def get_statistics_elasticsearch_settings(config: Config) -> ElasticsearchSettin
 
 def get_statistics_kibana_settings(config: Config) -> KibanaSettings | None:
     """Build optional Kibana settings for the statistics storage environment."""
+    LOGGER.debug("Running get_statistics_kibana_settings")
     host = config.get("indices_statistics_kibana_host")
     port = config.get("indices_statistics_kibana_port")
     if host is None and port is None:
@@ -374,6 +393,7 @@ def get_statistics_kibana_settings(config: Config) -> KibanaSettings | None:
 
 def create_kibana_client(config: Config) -> KibanaClient:
     """Create the Kibana client configured for statistics dashboards."""
+    LOGGER.debug("Running create_kibana_client")
     kibana_settings = get_statistics_kibana_settings(config)
     if kibana_settings is None:
         raise ConfigurationError(
@@ -386,6 +406,7 @@ def create_kibana_client(config: Config) -> KibanaClient:
 
 def create_elasticsearch_client(settings: ElasticsearchSettings):
     """Create a client with the connection settings shared by all scripts."""
+    LOGGER.debug("Running create_elasticsearch_client")
     client_settings = {
         "verify_certs": True,
         "basic_auth": settings.basic_auth,
@@ -411,6 +432,7 @@ def get_statistics_elasticsearch_client(collection_es_client, config: Config):
     fallback also supports callers that invoke a runner directly with a fully
     parsed configuration map, such as the e2e environment manager.
     """
+    LOGGER.debug("Running get_statistics_elasticsearch_client")
     injected_client = config.get(STATISTICS_CLIENT_CONFIG_KEY)
     if injected_client is not None:
         return injected_client
@@ -427,6 +449,7 @@ def get_statistics_elasticsearch_client(collection_es_client, config: Config):
 
 def get_cluster_uuid(es_client) -> str:
     """Return the non-empty cluster UUID reported by Elasticsearch."""
+    LOGGER.debug("Running get_cluster_uuid")
     cluster_uuid = es_client.info().get("cluster_uuid")
     if not cluster_uuid:
         raise ConfigurationError("Elasticsearch did not return a cluster_uuid.")
@@ -435,6 +458,7 @@ def get_cluster_uuid(es_client) -> str:
 
 def get_log_level(config: Config) -> int:
     """Return the numeric logging level selected in a configuration map."""
+    LOGGER.debug("Running get_log_level")
     log_level_name = str(config.get("log_level", "INFO")).upper()
     try:
         return LOG_LEVELS[log_level_name]
@@ -447,6 +471,7 @@ def get_log_level(config: Config) -> int:
 
 def index_document(es_client, target_index, statistics: BaseStatistics, doc_id=None):
     """Index any shared statistics model as an Elasticsearch document."""
+    LOGGER.debug("Running index_document")
     queue_document(
         es_client, target_index, statistics.to_document(), doc_id or statistics.document_id
     )
@@ -456,6 +481,7 @@ def bulk_index_documents(
     es_client, documents: Sequence[tuple[str, BaseStatistics]], *, operation="index"
 ) -> None:
     """Stage statistics writes, preserving each document's physical target index."""
+    LOGGER.debug("Running bulk_index_documents")
     with bulk_write_session(es_client):
         for target_index, statistics in documents:
             queue_document(
@@ -469,6 +495,7 @@ def update_last_seen_and_bulk_index(
     es_client, documents: Sequence[tuple[str, BaseStatistics]], *, operation="index"
 ) -> None:
     """Set ``last_seen`` and ``last_update`` for observed objects and bulk index them."""
+    LOGGER.debug("Running update_last_seen_and_bulk_index")
     observed_at = datetime.now(UTC)
     documents = tuple(documents)
     for _target_index, statistics in documents:
@@ -479,8 +506,9 @@ def update_last_seen_and_bulk_index(
 
 def index_run_log(es_client, target_index: str, run_log: RunLog, config=None) -> None:
     """Write one optional run-status document to its configured log index."""
+    LOGGER.debug("Running index_run_log")
     if not es_client.indices.exists_alias(name=target_index):
-        logging.getLogger(__name__).warning(
+        LOGGER.warning(
             "Skipping run log: write alias %s is not initialized. "
             "Run setup with an available alias name; an existing index must be "
             "migrated or a different log name configured.",
@@ -495,6 +523,7 @@ def index_run_log(es_client, target_index: str, run_log: RunLog, config=None) ->
 
 def get_application_version() -> str:
     """Read the application version declared in the project metadata."""
+    LOGGER.debug("Running get_application_version")
     try:
         with PROJECT_FILE.open("rb") as project_file:
             project_metadata = tomllib.load(project_file)
@@ -507,6 +536,7 @@ def get_application_version() -> str:
 
 def get_last_successful_run_version(es_client, log_index: str) -> str | None:
     """Return the version of the most recent non-error run, or a legacy baseline."""
+    LOGGER.debug("Running get_last_successful_run_version")
     if not es_client.indices.exists(index=log_index):
         return None
     response = es_client.search(
@@ -531,6 +561,7 @@ def get_last_successful_run_version(es_client, log_index: str) -> str | None:
 
 def run_pending_upgrades(es_client, config: Config) -> None:
     """Apply every upgrade after the last successful run up to this version."""
+    LOGGER.debug("Running run_pending_upgrades")
     log_index = config.get("indices_statistics_log")
     if not log_index:
         return
@@ -538,7 +569,6 @@ def run_pending_upgrades(es_client, config: Config) -> None:
     current_version = get_application_version()
     previous_version = get_last_successful_run_version(es_client, str(log_index))
     if previous_version is None:
-        LOGGER = logging.getLogger(__name__)
         LOGGER.info("No previous successful run was found; no upgrades are needed.")
         return
 
@@ -546,7 +576,7 @@ def run_pending_upgrades(es_client, config: Config) -> None:
     current_key = version_key(current_version)
     if previous_key >= current_key:
         if previous_key > current_key:
-            logging.getLogger(__name__).warning(
+            LOGGER.warning(
                 "The last successful run used newer version %s than this application %s; "
                 "upgrades are skipped.",
                 previous_version,
@@ -559,7 +589,7 @@ def run_pending_upgrades(es_client, config: Config) -> None:
     ):
         upgrade_key = version_key(upgrade_version)
         if previous_key < upgrade_key <= current_key:
-            logging.getLogger(__name__).info(
+            LOGGER.info(
                 "Running upgrade %s: %s",
                 upgrade_version,
                 upgrade_script.__name__,
@@ -569,10 +599,11 @@ def run_pending_upgrades(es_client, config: Config) -> None:
 
 def ensure_index_exists(es_client, index_name: str) -> bool:
     """Return whether an Elasticsearch index or alias exists, with setup guidance."""
+    LOGGER.debug("Running ensure_index_exists")
     if es_client.indices.exists(index=index_name):
         return True
 
-    logging.getLogger(__name__).error(
+    LOGGER.error(
         "Required index or alias %s does not exist. Run 'setup' first.",
         index_name,
     )
@@ -581,6 +612,7 @@ def ensure_index_exists(es_client, index_name: str) -> bool:
 
 def format_collection_for_report(collection):
     """Format index names from an Elasticsearch response or hit collection as lines."""
+    LOGGER.debug("Running format_collection_for_report")
     hits = (
         collection.get("hits", {}).get("hits", [])
         if isinstance(collection, dict)
@@ -593,6 +625,7 @@ def format_collection_for_report(collection):
 
 def write_to_file(filename, text):
     """Append text to a report file."""
+    LOGGER.debug("Running write_to_file")
     f = open(filename, "a")
     f.write(text)
     f.close()
@@ -600,6 +633,7 @@ def write_to_file(filename, text):
 
 def load_with_scroll(es_client, config, index_name: str | None = None):
     """Return this cluster's documents by scanning a statistics index."""
+    LOGGER.debug("Running load_with_scroll")
     return list(
         scan(
             es_client,
@@ -614,12 +648,14 @@ class RunWarningCapture(logging.Handler):
 
     def __init__(self) -> None:
         """Initialize the in-memory message collection."""
+        LOGGER.debug("Running RunWarningCapture.__init__")
         super().__init__(level=logging.WARNING)
         self.messages: list[str] = []
         self.setFormatter(logging.Formatter("%(levelname)s: %(message)s"))
 
     def emit(self, record: logging.LogRecord) -> None:
         """Store a formatted warning or error record for the final run status."""
+        LOGGER.debug("Running RunWarningCapture.emit")
         self.messages.append(self.format(record))
 
 
@@ -632,6 +668,7 @@ def run_statistics_script(
     module_name: str | None = None,
 ) -> None:
     """Run a statistics method with optional upgrades and persisted run status."""
+    LOGGER.debug("Running run_statistics_script")
     logger = logging.getLogger(run_method.__module__)
     started = datetime.now(UTC)
     statistics_client = None

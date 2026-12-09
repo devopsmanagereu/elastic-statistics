@@ -1,16 +1,22 @@
 """Versioned, ordered upgrade scripts for stored statistics resources."""
 
 from collections.abc import Callable, Mapping
+import logging
 from typing import Any
 
+
+LOGGER = logging.getLogger(__name__)
 
 UpgradeScript = Callable[[Any, Mapping[str, Any]], None]
 
 
 def upgrade(version: str):
     """Mark one function as the upgrade script introduced in ``version``."""
+    LOGGER.debug("Running upgrade")
+
     def decorate(function: UpgradeScript) -> UpgradeScript:
         """Attach the target application version to one upgrade function."""
+        LOGGER.debug("Running upgrade.decorate")
         setattr(function, "upgrade_version", version)
         return function
 
@@ -19,6 +25,7 @@ def upgrade(version: str):
 
 def get_upgrade_scripts() -> tuple[tuple[str, UpgradeScript], ...]:
     """Return registered upgrade scripts ordered by their target version."""
+    LOGGER.debug("Running get_upgrade_scripts")
     scripts = [
         (str(function.upgrade_version), function)
         for function in globals().values()
@@ -29,6 +36,7 @@ def get_upgrade_scripts() -> tuple[tuple[str, UpgradeScript], ...]:
 
 def version_key(version: str) -> tuple[int, ...]:
     """Convert a numeric dotted version into values suitable for ordering."""
+    LOGGER.debug("Running version_key")
     try:
         parts = tuple(int(part) for part in version.split("."))
     except ValueError as error:
@@ -43,6 +51,7 @@ def version_key(version: str) -> tuple[int, ...]:
 @upgrade("0.6.0")
 def upgrade_0_6_0(statistics_es_client, config: Mapping[str, Any]) -> None:
     """Add the lifecycle and run-log mappings introduced with version 0.6.0."""
+    LOGGER.debug("Running upgrade_0_6_0")
     # Imports stay local to avoid a module cycle while setup imports common.
     from setup import create_indices_statistics_index
     from setup import create_indices_statistics_log_index
@@ -55,6 +64,7 @@ def upgrade_0_6_0(statistics_es_client, config: Mapping[str, Any]) -> None:
 
 def run_upgrades_module(es_client, config: Mapping[str, Any]) -> None:
     """Run all pending upgrades as an explicitly selected application module."""
+    LOGGER.debug("Running run_upgrades_module")
     from common import get_statistics_elasticsearch_client
     from common import run_pending_upgrades
 
@@ -63,6 +73,7 @@ def run_upgrades_module(es_client, config: Mapping[str, Any]) -> None:
 
 def main() -> None:
     """Run the upgrades module from the command line or Docker entrypoint."""
+    LOGGER.debug("Running main")
     from action_registry import UPGRADES_MODULE
     from arg_parser import ArgParser
     from common import run_statistics_script

@@ -2,11 +2,14 @@
 
 from dataclasses import dataclass, field
 from datetime import datetime
+import logging
 from typing import Any, Mapping
 
 from BaseStatistics import BaseStatistics
 from BaseStatistics import normalize_datetime_to_utc
 
+
+LOGGER = logging.getLogger(__name__)
 
 INDEX_STATISTICS_DOCUMENT_FIELDS = frozenset(
     {
@@ -60,6 +63,7 @@ INDEX_STATISTICS_DOCUMENT_FIELDS = frozenset(
 
 def _parse_datetime(value: Any) -> datetime | None:
     """Convert an Elasticsearch ISO date value to ``datetime``."""
+    LOGGER.debug("Running _parse_datetime")
     if value is None:
         return value
     parsed_value = (
@@ -72,16 +76,19 @@ def _parse_datetime(value: Any) -> datetime | None:
 
 def _as_int(value: Any, default: int | None = None) -> int | None:
     """Convert an Elasticsearch response value to an integer."""
+    LOGGER.debug("Running _as_int")
     return default if value is None else int(value)
 
 
 def _as_float(value: Any, default: float | None = None) -> float | None:
     """Convert an Elasticsearch response value to a floating-point number."""
+    LOGGER.debug("Running _as_float")
     return default if value is None else float(value)
 
 
 def _parse_data_stream(value: Any) -> dict[str, str] | None:
     """Normalize current and legacy data-stream values to the ECS object form."""
+    LOGGER.debug("Running _parse_data_stream")
     if isinstance(value, Mapping):
         fields = {
             field_name: value.get(field_name)
@@ -149,6 +156,7 @@ class IndexStatistics(BaseStatistics):
     @property
     def avg_log_size_in_mb(self) -> float:
         """Return the primary index size averaged across its timestamp range."""
+        LOGGER.debug("Running IndexStatistics.avg_log_size_in_mb")
         if self.timestamp_range_hours <= 0:
             return 0.0
         return self.pri_store_size_in_mb / self.timestamp_range_hours
@@ -156,11 +164,13 @@ class IndexStatistics(BaseStatistics):
     @property
     def document_id(self) -> str:
         """Return the cluster-scoped index statistics document identifier."""
+        LOGGER.debug("Running IndexStatistics.document_id")
         return f"{self.cluster_uuid}#{self.index}"
 
     @classmethod
     def from_source(cls, source: Mapping[str, Any]) -> "IndexStatistics":
         """Create an instance from an Elasticsearch ``_source`` document."""
+        LOGGER.debug("Running IndexStatistics.from_source")
         aliases = source.get("alias", source.get("aliases", [])) or []
         timestamp = _parse_datetime(source["@timestamp"])
         if timestamp is None:
@@ -207,6 +217,7 @@ class IndexStatistics(BaseStatistics):
 
     def to_document(self) -> dict[str, Any]:
         """Convert this instance to a document ready for Elasticsearch indexing."""
+        LOGGER.debug("Running IndexStatistics.to_document")
         document = super().to_document()
         # Scripted updates retain JSON numeric types. Epoch-millisecond dates
         # must be longs rather than doubles, whose exponent notation is rejected.

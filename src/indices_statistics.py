@@ -40,11 +40,13 @@ DATA_STREAM_BACKING_INDEX_PATTERN = re.compile(
 
 def get_default_methods() -> tuple[str, ...]:
     """Return the methods executed when this module has no explicit selection."""
+    LOGGER.debug("Running get_default_methods")
     return ("is",)
 
 
 def get_non_deleted_indices_from_indices_statistics_index(all_indices):
     """Return statistics documents for indices that should remain in the cluster."""
+    LOGGER.debug("Running get_non_deleted_indices_from_indices_statistics_index")
     result = []
     for index in all_indices:
         statistics = IndexStatistics.from_source(index['_source'])
@@ -55,6 +57,7 @@ def get_non_deleted_indices_from_indices_statistics_index(all_indices):
 
 def get_document_by_id_from_indices_statistics_index(es_client, doc_id, config):
     """Return one statistics document by its identifier or raise ``NotFoundError``."""
+    LOGGER.debug("Running get_document_by_id_from_indices_statistics_index")
     result = es_client.search(index=config["indices_statistics_index_name"], query={
         "ids": {
             "values": [doc_id]
@@ -77,6 +80,7 @@ def get_document_by_id_from_indices_statistics_index(es_client, doc_id, config):
 
 def get_aliases_for_index(index, aliases):
     """Return aliases from a CAT response, or an empty list when none exist."""
+    LOGGER.debug("Running get_aliases_for_index")
     dict_aliases = {}
     for item in aliases:
         if item['index'] in dict_aliases:
@@ -89,6 +93,7 @@ def get_aliases_for_index(index, aliases):
 
 def is_write_index(index, aliases):
     """Return whether an index is the write index in the CAT aliases response."""
+    LOGGER.debug("Running is_write_index")
     result = "false"
     for item in aliases:
         if index == item['index'] and item['is_write_index'] == "true":
@@ -99,6 +104,7 @@ def is_write_index(index, aliases):
 
 def get_indices(es_client, indices, ignored_indices=()):
     """Return selected, non-ignored index sizes and document counts from CAT."""
+    LOGGER.debug("Running get_indices")
     index_patterns = parse_name_patterns(indices)
     result = es_client.cat.indices(
         index=",".join(index_patterns),
@@ -121,6 +127,7 @@ def get_indices(es_client, indices, ignored_indices=()):
 
 def get_index_settings(es_client, index):
     """Return the Elasticsearch settings for an index."""
+    LOGGER.debug("Running get_index_settings")
     return es_client.indices.get_settings(index=index)
 
 
@@ -130,6 +137,7 @@ def get_data_streams_by_backing_index(
     ignored_indices=(),
 ) -> dict[str, dict[str, str]]:
     """Map selected, non-ignored backing indices to their data-stream metadata."""
+    LOGGER.debug("Running get_data_streams_by_backing_index")
     try:
         response = es_client.indices.get_data_stream(name="*")
     except exceptions.ApiError as error:
@@ -164,6 +172,7 @@ def get_data_streams_by_backing_index(
 
 def parse_datetime_as_utc(value: str) -> datetime:
     """Parse an Elasticsearch date string and normalize it to UTC."""
+    LOGGER.debug("Running parse_datetime_as_utc")
     return normalize_datetime_to_utc(
         datetime.fromisoformat(value.replace("Z", "+00:00"))
     )
@@ -171,11 +180,13 @@ def parse_datetime_as_utc(value: str) -> datetime:
 
 def is_lifecycle_indexing_complete(lifecycle_settings) -> bool:
     """Return whether ILM marked an index as complete after rollover."""
+    LOGGER.debug("Running is_lifecycle_indexing_complete")
     return str(lifecycle_settings.get("indexing_complete", "false")).lower() == "true"
 
 
 def parse_regular_index_metadata(index_name: str, config) -> dict[str, str]:
     """Extract prefix, application, and ILM sequence from a regular index name."""
+    LOGGER.debug("Running parse_regular_index_metadata")
     separator = config.get(
         "index_metadata_separator",
         INDEX_METADATA_DEFAULTS["index_metadata_separator"],
@@ -208,6 +219,7 @@ def parse_regular_index_metadata(index_name: str, config) -> dict[str, str]:
 
 def parse_data_stream_metadata(data_stream_name: str) -> dict[str, str]:
     """Extract ECS type, dataset, and namespace from a data-stream name."""
+    LOGGER.debug("Running parse_data_stream_metadata")
     parts = data_stream_name.split("-")
     if len(parts) != 3 or not all(parts):
         LOGGER.warning(
@@ -225,6 +237,7 @@ def parse_data_stream_metadata(data_stream_name: str) -> dict[str, str]:
 
 def parse_data_stream_backing_index_metadata(index_name: str, config) -> dict[str, str]:
     """Extract the ILM date and sequence number from a data-stream backing index."""
+    LOGGER.debug("Running parse_data_stream_backing_index_metadata")
     match = DATA_STREAM_BACKING_INDEX_PATTERN.fullmatch(index_name)
     if match is None:
         return {}
@@ -244,6 +257,7 @@ def get_index_metadata(
     index_name: str, data_stream: dict[str, str] | None, config
 ) -> dict[str, str]:
     """Return metadata from a data stream or from a regular index name."""
+    LOGGER.debug("Running get_index_metadata")
     metadata = (
         parse_data_stream_backing_index_metadata(index_name, config)
         if data_stream is not None
@@ -276,6 +290,7 @@ def get_index_stats(
         data_stream: dict[str, str] | None = None,
 ):
     """Populate current metrics for an index and bulk persist its document."""
+    LOGGER.debug("Running get_index_stats")
     index = index_statistics.index
     index_statistics.data_stream = data_stream
     index_statistics.index_metadata = get_index_metadata(
@@ -386,6 +401,7 @@ def get_latest_hourly_timestamp(
     index_statistics: IndexStatistics,
 ) -> datetime | None:
     """Return the latest stored hourly timestamp for one index in one cluster."""
+    LOGGER.debug("Running get_latest_hourly_timestamp")
     response = es_client.search(
         index=hourly_index_name,
         size=1,
@@ -417,6 +433,7 @@ def get_hourly_document_id(
     timestamp: datetime,
 ) -> str:
     """Build a stable cluster-, index-, and hour-specific hourly document ID."""
+    LOGGER.debug("Running get_hourly_document_id")
     return (
         f"{index_statistics.cluster_uuid}#{index_statistics.index}#"
         f"{format_datetime_as_utc(timestamp)}"
@@ -425,6 +442,7 @@ def get_hourly_document_id(
 
 def log_to_hourly_index(es_client, index_statistics: IndexStatistics, hourly_result, config):
     """Store new or current cluster-scoped hourly counts and index-size averages."""
+    LOGGER.debug("Running log_to_hourly_index")
     hourly_index_name = config["indices_statistics_hourly_index_name"]
     if not ensure_index_exists(es_client, hourly_index_name):
         return
@@ -465,6 +483,7 @@ def log_to_hourly_index(es_client, index_statistics: IndexStatistics, hourly_res
 
 def record_index_error(es_client, target_index, index_statistics: IndexStatistics, error, *, is_new=False) -> None:
     """Persist an index-level Elasticsearch error in its statistics document."""
+    LOGGER.debug("Running record_index_error")
     index_statistics.state = "error"
     index_statistics.state_details = [str(error)]
     index_statistics.is_write_index = False
@@ -478,6 +497,7 @@ def record_index_error(es_client, target_index, index_statistics: IndexStatistic
 
 def process_non_deleted_indices(es_client, is_indices, current_cluster_indices, config):
     """Refresh observed indices and mark missing tracked indices as deleted."""
+    LOGGER.debug("Running process_non_deleted_indices")
     LOGGER.info("Processing all non deleted indices")
     is_indices_filtered = get_non_deleted_indices_from_indices_statistics_index(is_indices)
 
@@ -519,6 +539,7 @@ def process_all_cluster_indices(
         data_streams_by_backing_index: dict[str, dict[str, str]] | None = None,
 ):
     """Create or refresh statistics documents for applicable cluster indices."""
+    LOGGER.debug("Running process_all_cluster_indices")
     LOGGER.info("Processing all cluster indices")
     data_streams_by_backing_index = data_streams_by_backing_index or {}
     dict_is_indices = {}
@@ -604,6 +625,7 @@ def process_all_cluster_indices(
 
 def check_index(index):
     """Normalize a trailing ``-*`` pattern for matching existing aliases."""
+    LOGGER.debug("Running check_index")
     if index.endswith("-*"):
         edited_index = index[:-2] + "*"
         LOGGER.warning(f"Index {index} was reduced to {edited_index} in order to match existing aliases")
@@ -614,6 +636,7 @@ def check_index(index):
 
 def count_fields(properties):
     """Count mapping fields recursively, including multi-fields and nested properties."""
+    LOGGER.debug("Running count_fields")
     count = 0
     for field, details in properties.items():
         count += 1
@@ -626,6 +649,7 @@ def count_fields(properties):
 
 def prepare_for_aliases_request(index):
     """Convert an index name or wildcard into the matching alias prefix."""
+    LOGGER.debug("Running prepare_for_aliases_request")
     if index.endswith("-*"):
         return index[:-2]
     elif re.search(r"-\d{6}$", index):
@@ -636,6 +660,7 @@ def prepare_for_aliases_request(index):
 
 def run_indices_statistics(es, config):
     """Execute the index-statistics methods selected for this module."""
+    LOGGER.debug("Running run_indices_statistics")
     statistics_es_client = get_statistics_elasticsearch_client(es, config)
     if not ensure_index_exists(
         statistics_es_client,
@@ -692,6 +717,7 @@ def run_indices_statistics(es, config):
 
 def main():
     """Run the index statistics command-line program."""
+    LOGGER.debug("Running main")
     config = ArgParser(ArgParser.INDICES_STATISTICS).get_config()
     run_statistics_script(
         run_indices_statistics,

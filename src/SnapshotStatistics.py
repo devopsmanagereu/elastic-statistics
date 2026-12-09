@@ -2,14 +2,19 @@
 
 from dataclasses import dataclass, field
 from datetime import datetime
+import logging
 from typing import Any, Mapping
 
 from BaseStatistics import BaseStatistics
 from BaseStatistics import normalize_datetime_to_utc
 
 
+LOGGER = logging.getLogger(__name__)
+
+
 def _parse_datetime(value: Any) -> datetime | None:
     """Convert an Elasticsearch date value to a UTC ``datetime``."""
+    LOGGER.debug("Running _parse_datetime")
     if value is None:
         return None
     parsed_value = (
@@ -50,11 +55,13 @@ class SnapshotStatistics(BaseStatistics):
     @property
     def document_id(self) -> str:
         """Return the cluster-scoped snapshot statistics document identifier."""
+        LOGGER.debug("Running SnapshotStatistics.document_id")
         return f"{self.cluster_uuid}#{self.repository_name}#{self.snapshot_name}"
 
     @classmethod
     def from_source(cls, source: Mapping[str, Any]) -> "SnapshotStatistics":
         """Create a snapshot-statistics instance from an Elasticsearch source."""
+        LOGGER.debug("Running SnapshotStatistics.from_source")
         timestamp = _parse_datetime(source.get("@timestamp"))
         if timestamp is None:
             raise ValueError("Snapshot statistics documents require a non-null @timestamp.")

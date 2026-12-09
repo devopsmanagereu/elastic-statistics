@@ -1,6 +1,7 @@
 """Dispatch configured modules to their command-line programs."""
 
 from collections.abc import Mapping, Sequence
+import logging
 from pathlib import Path
 import subprocess
 import sys
@@ -14,6 +15,8 @@ from action_registry import UPGRADES_MODULE
 from arg_parser import ArgParser
 from common import ConfigurationError
 
+
+LOGGER = logging.getLogger(__name__)
 
 SOURCE_DIRECTORY = Path(__file__).resolve().parent
 MODULE_SCRIPTS = {
@@ -30,6 +33,7 @@ SETUP_ENDPOINTS = frozenset(
 
 def get_runner_scripts(modules: Mapping[str, object]) -> tuple[str, ...]:
     """Return selected statistics-module scripts in their required order."""
+    LOGGER.debug("Running get_runner_scripts")
     return tuple(
         MODULE_SCRIPTS[module_name]
         for module_name in STATISTICS_MODULES
@@ -39,6 +43,7 @@ def get_runner_scripts(modules: Mapping[str, object]) -> tuple[str, ...]:
 
 def run_script(script_name: str, arguments: Sequence[str]) -> None:
     """Run one source script with the arguments supplied to the entrypoint."""
+    LOGGER.debug("Running run_script")
     subprocess.run(
         [sys.executable, str(SOURCE_DIRECTORY / script_name), *arguments],
         check=True,
@@ -47,6 +52,7 @@ def run_script(script_name: str, arguments: Sequence[str]) -> None:
 
 def run_explicit_module(module_name: str, arguments: Sequence[str]) -> int:
     """Run one module selected as the first Docker command argument."""
+    LOGGER.debug("Running run_explicit_module")
     if module_name == "setup":
         run_script(MODULE_SCRIPTS[SETUP_MODULE], arguments)
         return 0
@@ -59,6 +65,7 @@ def run_explicit_module(module_name: str, arguments: Sequence[str]) -> int:
 
 def main(argv: Sequence[str] | None = None) -> int:
     """Run an explicit module or every statistics module selected by ``MODULES``."""
+    LOGGER.debug("Running main")
     arguments = list(sys.argv[1:] if argv is None else argv)
     if arguments[:1] and arguments[0] in {
         *STATISTICS_MODULES,

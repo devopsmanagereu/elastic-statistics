@@ -18,6 +18,7 @@ _ACTIVE_WRITER = ContextVar("bulk_writer", default=None)
 
 def bulk_response_errors(response, expected_operations: int) -> list[str]:
     """Check every item, including malformed or incomplete responses."""
+    LOGGER.debug("Running bulk_response_errors")
     if not isinstance(response, Mapping):
         return ["Invalid bulk response: expected a JSON object"]
     items = response.get("items")
@@ -51,6 +52,7 @@ class BulkWriter:
     """Create files of at most 1000 operations and submit them after collection."""
 
     def __init__(self, es_client, *, log_level="INFO", directory=None):
+        LOGGER.debug("Running BulkWriter.__init__")
         self.es_client = es_client
         self.keep_successful_files = str(log_level).upper() == "DEBUG"
         self.root = Path(directory) if directory is not None else BULK_DIRECTORY
@@ -63,6 +65,7 @@ class BulkWriter:
         replace=False, require_alias=False,
     ):
         """Append one complete index or update operation without sending it."""
+        LOGGER.debug("Running BulkWriter.add")
         if operation not in {"index", "update"}:
             raise ValueError(f"Unsupported bulk operation: {operation}")
         if operation == "update" and document_id is None:
@@ -99,6 +102,7 @@ class BulkWriter:
 
     def submit(self):
         """Send every staged file, persist responses, and retain failed file pairs."""
+        LOGGER.debug("Running BulkWriter.submit")
         failed_files = []
         for position, path in enumerate(self.files):
             result_path = path.with_name(f"{path.stem}-result.json")
@@ -141,6 +145,7 @@ class BulkWriter:
 @contextmanager
 def bulk_write_session(es_client, config=None):
     """Share one staging queue across all writes in a collection run."""
+    LOGGER.debug("Running bulk_write_session")
     active = _ACTIVE_WRITER.get()
     if active is not None and active.es_client is es_client:
         yield active
@@ -159,6 +164,7 @@ def queue_document(
     operation="index", replace=False, require_alias=False,
 ):
     """Stage a write in the current run, or submit a standalone write via a file."""
+    LOGGER.debug("Running queue_document")
     with bulk_write_session(es_client) as writer:
         writer.add(
             operation, target_index, document, document_id,

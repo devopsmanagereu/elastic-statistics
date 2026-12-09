@@ -108,8 +108,7 @@ def test_ilm_setup_creates_policy_template_and_initial_write_index(
     helper, name_key, policy_key,
 ):
     """All statistics destinations inherit ILM and mappings after rollover."""
-    client = Mock()
-    client.security.authenticate.return_value = {"username": "elastic"}
+    client = Mock(spec=["indices", "ilm"])
     client.indices.exists_alias.return_value = False
     client.indices.exists.return_value = False
     policy = {"policy": {"phases": {
@@ -332,10 +331,6 @@ def test_create_primary_index_adds_all_index_metadata_mappings():
     """Verify the primary statistics index stores the same metadata as hourly."""
     client = ElasticsearchClientWithIndices()
     config = {"indices_statistics_index_name": "custom-statistics"}
-    client.security = type(
-        "SecurityClient",
-        (), {"authenticate": staticmethod(lambda: {"username": "elastic"})},
-    )()
 
     create_indices_statistics_index(client, config)
 

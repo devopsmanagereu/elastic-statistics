@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import logging
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 import os
@@ -21,22 +22,26 @@ from common import parse_ca_certs
 from common import parse_name_patterns
 
 
+LOGGER = logging.getLogger(__name__)
 Config = dict[str, Any]
 RequiredWhen = Callable[[Config], bool]
 
 
 def never_required(_config: Config) -> bool:
     """Indicate that a setting is optional because it has a safe default."""
+    LOGGER.debug("Running never_required")
     return False
 
 
 def always_required(_config: Config) -> bool:
     """Indicate that a setting is required for every invocation of a profile."""
+    LOGGER.debug("Running always_required")
     return True
 
 
 def required_for_snapshot_modules(config: Config) -> bool:
     """Require a repository when selected module methods need snapshots."""
+    LOGGER.debug("Running required_for_snapshot_modules")
     modules = config["modules"]
     if SNAPSHOT_STATISTICS_MODULE in modules:
         return True
@@ -50,6 +55,7 @@ def required_for_snapshot_modules(config: Config) -> bool:
 
 def parse_boolean(value: str | bool) -> bool:
     """Convert a configuration value to a boolean or raise a configuration error."""
+    LOGGER.debug("Running parse_boolean")
     if isinstance(value, bool):
         return value
 
@@ -63,12 +69,14 @@ def parse_boolean(value: str | bool) -> bool:
 
 def parse_repository_names(value: str | Sequence[str]) -> list[str]:
     """Split a comma-separated repository setting into non-empty names."""
+    LOGGER.debug("Running parse_repository_names")
     values = value.split(",") if isinstance(value, str) else value
     return [repository_name.strip() for repository_name in values if repository_name.strip()]
 
 
 def parse_configuration_text(value: str) -> str:
     """Normalize a text setting, including Docker env-file quote characters."""
+    LOGGER.debug("Running parse_configuration_text")
     normalized_value = value.strip()
     if (
         len(normalized_value) >= 2
@@ -81,6 +89,7 @@ def parse_configuration_text(value: str) -> str:
 
 def parse_backup_assets(value: str | bool) -> str | bool:
     """Return a backup base directory, or ``False`` when asset backups are disabled."""
+    LOGGER.debug("Running parse_backup_assets")
     if isinstance(value, bool):
         if value:
             raise ConfigurationError(
@@ -100,6 +109,7 @@ def parse_backup_assets(value: str | bool) -> str | bool:
 
 def parse_ilm_policy(value: str) -> dict[str, Any] | None:
     """Parse an optional ILM request body from an environment setting."""
+    LOGGER.debug("Running parse_ilm_policy")
     normalized_value = parse_configuration_text(value)
     if not normalized_value:
         return None
@@ -119,6 +129,7 @@ def parse_ilm_policy(value: str) -> dict[str, Any] | None:
 
 def parse_modules(value: str | Sequence[str]) -> dict[str, tuple[str, ...] | None]:
     """Parse ``MODULES`` into ordered module names and optional method selections."""
+    LOGGER.debug("Running parse_modules")
     raw_value = value if isinstance(value, str) else ",".join(value)
     definitions = []
     current_definition = []
@@ -192,6 +203,7 @@ class ConfigField:
 
     def get_environment_value(self) -> Any:
         """Return the environment value for this field, falling back to its default."""
+        LOGGER.debug("Running ConfigField.get_environment_value")
         value = os.getenv(self.environment_variable)
         if value is None:
             for legacy_environment_variable in self.legacy_environment_variables:
@@ -204,6 +216,7 @@ class ConfigField:
 
     def add_to(self, parser: argparse.ArgumentParser) -> None:
         """Register this field as an optional command-line argument when it has flags."""
+        LOGGER.debug("Running ConfigField.add_to")
         if not self.flags:
             return
 
@@ -514,6 +527,7 @@ class ArgParser:
         dotenv_path: str | Path | None = None,
     ) -> None:
         """Initialize a parser for one supported command profile."""
+        LOGGER.debug("Running ArgParser.__init__")
         if profile not in {
             self.INDICES_STATISTICS,
             self.SETUP,
@@ -528,6 +542,7 @@ class ArgParser:
     @classmethod
     def get_environment_value(cls, key: str) -> Any:
         """Return a runtime-only environment value defined by the shared schema."""
+        LOGGER.debug("Running ArgParser.get_environment_value")
         load_dotenv(override=False)
         for field in cls.RUNTIME_FIELDS:
             if field.key == key:
@@ -536,6 +551,7 @@ class ArgParser:
 
     def get_config(self) -> Config:
         """Return validated configuration, with command-line values overriding ``.env``."""
+        LOGGER.debug("Running ArgParser.get_config")
         load_dotenv(dotenv_path=self.dotenv_path, override=False)
         parser = argparse.ArgumentParser(description=self._description())
         fields = self._fields()
@@ -557,6 +573,7 @@ class ArgParser:
 
     def _description(self) -> str:
         """Return the command-line description for the selected profile."""
+        LOGGER.debug("Running ArgParser._description")
         if self.profile == self.INDICES_STATISTICS:
             return "Collect Elasticsearch index statistics."
         if self.profile == self.SETUP_ELASTICSEARCH:
@@ -567,6 +584,7 @@ class ArgParser:
 
     def _fields(self) -> tuple[ConfigField, ...]:
         """Return the schema fields enabled for the selected profile."""
+        LOGGER.debug("Running ArgParser._fields")
         if self.profile == self.INDICES_STATISTICS:
             profile_fields = self.INDICES_FIELDS
         elif self.profile == self.SETUP_ELASTICSEARCH:
@@ -583,6 +601,7 @@ class ArgParser:
     @staticmethod
     def _apply_statistics_storage_defaults(config: Config) -> None:
         """Reuse source connection values when a separate storage host is omitted."""
+        LOGGER.debug("Running ArgParser._apply_statistics_storage_defaults")
         storage_defaults = {
             "indices_statistics_elastic_host": config["elastic_host"],
             "indices_statistics_es_port": config["es_port"],
@@ -595,6 +614,7 @@ class ArgParser:
 
     def _resolve_ca_cert_paths(self, config: Config) -> None:
         """Resolve relative CA certificate paths from the selected dotenv file."""
+        LOGGER.debug("Running ArgParser._resolve_ca_cert_paths")
         if not config["ca_certs"]:
             return
         base_path = (
@@ -611,6 +631,7 @@ class ArgParser:
     @staticmethod
     def _validate_index_metadata_settings(config: Config) -> None:
         """Validate field names used for index and data-stream metadata."""
+        LOGGER.debug("Running ArgParser._validate_index_metadata_settings")
         if not config["index_metadata_separator"]:
             raise ConfigurationError(
                 "INDEX_METADATA_SEPARATOR must not be empty."
@@ -647,6 +668,7 @@ class ArgParser:
     @staticmethod
     def _validate_collection_patterns(config: Config) -> None:
         """Ensure configured index and snapshot selectors are not empty."""
+        LOGGER.debug("Running ArgParser._validate_collection_patterns")
         for key, environment_variable in (
             ("indices", "INDICES"),
             ("snapshots", "SNAPSHOTS"),
@@ -659,6 +681,7 @@ class ArgParser:
     @staticmethod
     def _validate_required_fields(config: Config, fields: Sequence[ConfigField]) -> None:
         """Raise a helpful error when a conditionally required field is absent."""
+        LOGGER.debug("Running ArgParser._validate_required_fields")
         missing_fields = [
             f"{field.environment_variable} ({field.required_description})"
             for field in fields

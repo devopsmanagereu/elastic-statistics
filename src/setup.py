@@ -40,6 +40,7 @@ INDEX_METADATA_CONFIGURATION_DEFAULTS = {
 
 def load_index_mapping_asset(asset_name: str) -> dict[str, Any]:
     """Load and validate one Elasticsearch mapping declared as an index asset."""
+    LOGGER.debug("Running load_index_mapping_asset")
     asset_path = ASSETS_DIRECTORY / INDEX_ASSET_DIRECTORY / asset_name
     try:
         mapping = json.loads(asset_path.read_text(encoding="utf-8"))
@@ -67,6 +68,7 @@ def configuration_differences(
     expected: Mapping[str, Any], actual: Mapping[str, Any], path: str = ""
 ) -> list[str]:
     """Return declared settings that are missing or different in an existing object."""
+    LOGGER.debug("Running configuration_differences")
     differences = []
     for key, expected_value in expected.items():
         key_path = f"{path}.{key}" if path else key
@@ -93,6 +95,7 @@ def configuration_differences(
 
 def expected_index_configuration(mappings: Mapping[str, Any]) -> dict[str, Any]:
     """Return the subset of index configuration controlled by this project."""
+    LOGGER.debug("Running expected_index_configuration")
     return {
         "mappings": dict(mappings),
         "settings": {
@@ -111,6 +114,7 @@ def add_missing_mapping_properties(
     existing_configuration: Mapping[str, Any],
 ) -> None:
     """Add missing stored fields and synchronize managed runtime definitions."""
+    LOGGER.debug("Running add_missing_mapping_properties")
     expected_properties = mappings.get("properties")
     existing_mappings = existing_configuration.get("mappings")
     if not isinstance(expected_properties, Mapping) or not isinstance(
@@ -155,6 +159,7 @@ def validate_existing_index(
     *, lifecycle: Mapping[str, str] | None = None,
 ) -> bool:
     """Validate an existing index without replacing conflicting configuration."""
+    LOGGER.debug("Running validate_existing_index")
     response = es_client.indices.get(index=index_name)
     try:
         existing_configuration = response[index_name]
@@ -186,6 +191,7 @@ def validate_existing_index(
 
 def create_or_validate_index(es_client, index_name: str, mappings: Mapping[str, Any]) -> None:
     """Create a statistics index or verify it already has the expected settings."""
+    LOGGER.debug("Running create_or_validate_index")
     if es_client.indices.exists(index=index_name):
         if validate_existing_index(es_client, index_name, mappings):
             LOGGER.info("Index %s already exists with the expected configuration", index_name)
@@ -206,6 +212,7 @@ def create_or_validate_statistics_index(
     ilm_policy: Mapping[str, Any] | None,
 ) -> None:
     """Set up a rolling write alias when an ILM policy is configured."""
+    LOGGER.debug("Running create_or_validate_statistics_index")
     if ilm_policy is None:
         create_or_validate_index(es_client, index_name, mappings)
         return
@@ -268,9 +275,8 @@ def create_or_validate_statistics_index(
 
 
 def create_indices_statistics_index(es_client, config) -> None:
-    """Verify access and create or validate the primary statistics index."""
-    authenticated_user = es_client.security.authenticate()
-    LOGGER.info("Authenticated as %s", authenticated_user["username"])
+    """Create or validate the primary statistics index."""
+    LOGGER.debug("Running create_indices_statistics_index")
     create_or_validate_statistics_index(
         es_client,
         config["indices_statistics_index_name"],
@@ -283,6 +289,7 @@ def mappings_with_index_metadata(
     mappings: Mapping[str, Any], config: Mapping[str, Any]
 ) -> dict[str, Any]:
     """Return mappings extended with configured index and data-stream metadata fields."""
+    LOGGER.debug("Running mappings_with_index_metadata")
     configured_field_names = tuple(
         str(config.get(config_key, default_value)).strip()
         for config_key, default_value in INDEX_METADATA_CONFIGURATION_DEFAULTS.items()
@@ -334,6 +341,7 @@ def mappings_with_index_metadata(
 
 def create_hourly_indices_statistics_index(es_client, config) -> None:
     """Create or validate the separate hourly-statistics index."""
+    LOGGER.debug("Running create_hourly_indices_statistics_index")
     create_or_validate_statistics_index(
         es_client,
         config["indices_statistics_hourly_index_name"],
@@ -344,6 +352,7 @@ def create_hourly_indices_statistics_index(es_client, config) -> None:
 
 def create_snapshot_statistics_index(es_client, config) -> None:
     """Create or validate the snapshot-statistics index."""
+    LOGGER.debug("Running create_snapshot_statistics_index")
     create_or_validate_statistics_index(
         es_client,
         config["snapshot_statistics_index_name"],
@@ -354,6 +363,7 @@ def create_snapshot_statistics_index(es_client, config) -> None:
 
 def create_indices_statistics_log_index(es_client, config) -> None:
     """Bootstrap run-log storage with the configured ILM policy and write alias."""
+    LOGGER.debug("Running create_indices_statistics_log_index")
     log_index_name = config.get("indices_statistics_log")
     if log_index_name:
         ilm_policy = config.get("elastic_statistics_log_ilm_policy")
@@ -370,6 +380,7 @@ def create_indices_statistics_log_index(es_client, config) -> None:
 
 def setup_elasticsearch(es_client, config) -> None:
     """Create the configured Elasticsearch indices for statistics collection."""
+    LOGGER.debug("Running setup_elasticsearch")
     statistics_es_client = get_statistics_elasticsearch_client(es_client, config)
     if config.get("indices_statistics_log"):
         create_indices_statistics_log_index(statistics_es_client, config)
@@ -381,6 +392,7 @@ def setup_elasticsearch(es_client, config) -> None:
 
 def expected_data_view(data_view_id: str, index_name: str) -> dict[str, Any]:
     """Return the data-view settings owned by this project."""
+    LOGGER.debug("Running expected_data_view")
     return {
         "id": data_view_id,
         "name": index_name,
@@ -392,6 +404,7 @@ def expected_data_view(data_view_id: str, index_name: str) -> dict[str, Any]:
 
 def get_optional_data_view(kibana_client, data_view_id: str) -> dict[str, Any] | None:
     """Return one data view or ``None`` when Kibana reports that it is absent."""
+    LOGGER.debug("Running get_optional_data_view")
     try:
         response = kibana_client.request_json(
             "GET", f"/api/data_views/data_view/{data_view_id}"
@@ -411,6 +424,7 @@ def get_optional_data_view(kibana_client, data_view_id: str) -> dict[str, Any] |
 
 def ensure_no_conflicting_data_view(kibana_client, index_name: str) -> bool:
     """Return whether no other data view owns the requested title."""
+    LOGGER.debug("Running ensure_no_conflicting_data_view")
     response = kibana_client.request_json("GET", "/api/data_views")
     data_views = response.get("data_view", response.get("data_views", []))
     if not isinstance(data_views, list):
@@ -433,6 +447,7 @@ def ensure_no_conflicting_data_view(kibana_client, index_name: str) -> bool:
 
 def create_data_view(kibana_client, data_view_id: str, index_name: str) -> None:
     """Create a data view without replacing an existing incompatible object."""
+    LOGGER.debug("Running create_data_view")
     desired_data_view = expected_data_view(data_view_id, index_name)
     existing_data_view = get_optional_data_view(kibana_client, data_view_id)
     if existing_data_view is not None:
@@ -463,6 +478,7 @@ def create_data_view(kibana_client, data_view_id: str, index_name: str) -> None:
 
 def get_asset_path(asset_name: str) -> Path:
     """Return the bundled asset path, accepting legacy dashboard-only filenames."""
+    LOGGER.debug("Running get_asset_path")
     asset_path = ASSETS_DIRECTORY / asset_name
     if asset_path.is_file():
         return asset_path
@@ -475,6 +491,7 @@ def get_asset_path(asset_name: str) -> Path:
 
 def get_managed_asset_names() -> tuple[str, ...]:
     """Return every bundled saved-object archive from the managed asset folders."""
+    LOGGER.debug("Running get_managed_asset_names")
     asset_names = []
     for directory_name in ASSET_DIRECTORIES:
         directory = ASSETS_DIRECTORY / directory_name
@@ -489,6 +506,7 @@ def get_managed_asset_names() -> tuple[str, ...]:
 
 def load_dashboard_asset(asset_name: str) -> bytes:
     """Load one exported Kibana saved-object archive from the assets directory."""
+    LOGGER.debug("Running load_dashboard_asset")
     asset_path = get_asset_path(asset_name)
     try:
         dashboard = asset_path.read_bytes()
@@ -503,6 +521,7 @@ def load_dashboard_asset(asset_name: str) -> bytes:
 
 def parse_dashboard_asset(asset_name: str) -> list[dict[str, Any]]:
     """Read and validate the saved objects declared in one dashboard asset."""
+    LOGGER.debug("Running parse_dashboard_asset")
     try:
         saved_objects = [
             json.loads(line)
@@ -523,6 +542,7 @@ def parse_dashboard_asset(asset_name: str) -> list[dict[str, Any]]:
 
 def get_optional_saved_object(kibana_client, object_type: str, object_id: str):
     """Return one saved object or ``None`` when it is absent from Kibana."""
+    LOGGER.debug("Running get_optional_saved_object")
     try:
         return kibana_client.request_json(
             "GET", f"/api/saved_objects/{object_type}/{object_id}"
@@ -541,6 +561,7 @@ def import_saved_object_asset(
     asset_label: str = "Kibana asset",
 ) -> None:
     """Import one asset archive and replace conflicts only when explicitly enabled."""
+    LOGGER.debug("Running import_saved_object_asset")
     dashboard = load_dashboard_asset(asset_name)
     expected_saved_objects = parse_dashboard_asset(asset_name)
 
@@ -603,6 +624,7 @@ def import_dashboard_asset(
     overwrite_assets: bool = False,
 ) -> None:
     """Import one dashboard archive and replace conflicts only when explicitly enabled."""
+    LOGGER.debug("Running import_dashboard_asset")
     dashboard_ids = {
         saved_object["id"]
         for saved_object in parse_dashboard_asset(asset_name)
@@ -623,6 +645,7 @@ def import_dashboard_asset(
 
 def get_asset_backup_directory(config: Mapping[str, Any]) -> Path | None:
     """Create and return the requested pre-change asset backup directory."""
+    LOGGER.debug("Running get_asset_backup_directory")
     backup_root = config.get("backup_assets", False)
     if not backup_root:
         return None
@@ -649,6 +672,7 @@ def get_asset_backup_directory(config: Mapping[str, Any]) -> Path | None:
 
 def backup_existing_assets(kibana_client, config: Mapping[str, Any]) -> Path | None:
     """Export configured Kibana assets and managed data views before a change."""
+    LOGGER.debug("Running backup_existing_assets")
     backup_directory = get_asset_backup_directory(config)
     if backup_directory is None:
         return None
@@ -688,6 +712,7 @@ def backup_existing_assets(kibana_client, config: Mapping[str, Any]) -> Path | N
 
 def delete_managed_assets(kibana_client) -> None:
     """Delete every saved object bundled by the application, preserving unrelated ones."""
+    LOGGER.debug("Running delete_managed_assets")
     deletion_order = {"dashboard": 0, "visualization": 1, "search": 2}
     managed_objects = {
         (saved_object["type"], saved_object["id"])
@@ -722,6 +747,7 @@ def delete_managed_assets(kibana_client) -> None:
 
 def get_managed_index_names(config: Mapping[str, Any]) -> tuple[str, ...]:
     """Return configured Elasticsearch indices created and owned by this application."""
+    LOGGER.debug("Running get_managed_index_names")
     index_names = [
         str(config.get("indices_statistics_index_name", "indices_statistics")),
         str(
@@ -738,6 +764,7 @@ def get_managed_index_names(config: Mapping[str, Any]) -> tuple[str, ...]:
 
 def delete_managed_indices(es_client, config: Mapping[str, Any]) -> None:
     """Delete every configured Elasticsearch index created from an index asset."""
+    LOGGER.debug("Running delete_managed_indices")
     for index_name in get_managed_index_names(config):
         if not es_client.indices.exists(index=index_name):
             continue
@@ -751,6 +778,7 @@ def delete_managed_indices(es_client, config: Mapping[str, Any]) -> None:
 
 def setup_kibana(_es_client, config) -> None:
     """Create Kibana data views and dashboards for the configured statistics indices."""
+    LOGGER.debug("Running setup_kibana")
     kibana_client = create_kibana_client(config)
     status = kibana_client.request_json("GET", "/api/status")
     version = status.get("version", {}).get("number", "unknown")
@@ -795,6 +823,7 @@ def setup_kibana(_es_client, config) -> None:
 
 def delete_all_assets(es_client, config) -> None:
     """Back up if configured, then remove every Kibana and Elasticsearch asset."""
+    LOGGER.debug("Running delete_all_assets")
     kibana_client = create_kibana_client(config)
     status = kibana_client.request_json("GET", "/api/status")
     version = status.get("version", {}).get("number", "unknown")
@@ -806,6 +835,7 @@ def delete_all_assets(es_client, config) -> None:
 
 def setup(es_client, config) -> None:
     """Run the Elasticsearch and Kibana setup endpoints in their required order."""
+    LOGGER.debug("Running setup")
     setup_elasticsearch(es_client, config)
     setup_kibana(es_client, config)
 
@@ -820,6 +850,7 @@ SETUP_ENDPOINTS = {
 
 def main(argv: Sequence[str] | None = None) -> None:
     """Run the requested resource-setup endpoint from the command line."""
+    LOGGER.debug("Running main")
     arguments = list(sys.argv[1:] if argv is None else argv)
     endpoint_name = (
         arguments.pop(0)

@@ -3,9 +3,13 @@
 from dataclasses import asdict
 from dataclasses import dataclass
 from datetime import datetime
+import logging
 from typing import Any
 
 from BaseStatistics import format_datetime_as_utc
+
+
+LOGGER = logging.getLogger(__name__)
 
 
 @dataclass(slots=True)
@@ -22,6 +26,7 @@ class RunLog:
 
     def to_document(self) -> dict[str, Any]:
         """Convert this run result to an Elasticsearch document."""
+        LOGGER.debug("Running RunLog.to_document")
         document = {
             key: format_datetime_as_utc(value)
             if isinstance(value, datetime)

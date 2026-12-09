@@ -26,11 +26,13 @@ LOGGER = logging.getLogger(__name__)
 
 def get_default_methods() -> tuple[str, ...]:
     """Return the methods executed when this module has no explicit selection."""
+    LOGGER.debug("Running get_default_methods")
     return ("ps",)
 
 
 def get_no_lifecycle_indices(all_indices):
     """Return statistics documents for indices that have no lifecycle policy."""
+    LOGGER.debug("Running get_no_lifecycle_indices")
     result = []
     for index in all_indices:
         statistics = IndexStatistics.from_source(index['_source'])
@@ -41,6 +43,7 @@ def get_no_lifecycle_indices(all_indices):
 # TODO replace request for loaded data
 def get_docs_count_zero_indices_in_last_48hours(es_client, config):
     """Find statistics documents for indices with no documents updated in two days."""
+    LOGGER.debug("Running get_docs_count_zero_indices_in_last_48hours")
     result = es_client.search(index=config["indices_statistics_index_name"], size=100000, query={
         "bool": {
             "filter": [
@@ -71,6 +74,7 @@ def run_check_snapshots(es, config):
     Table 1: Indices without snapshot.
     Table 2: Indices from snapshots, which don't have index in cluster. First column index name, second column snapshot name.
     """
+    LOGGER.debug("Running run_check_snapshots")
     repository_names = parse_repository_names(config.get("s3_repository_name") or [])
     if not repository_names:
         raise ConfigurationError("Snapshot checking requires at least one snapshot repository.")
@@ -146,6 +150,7 @@ def run_check_snapshots(es, config):
 
 def run_data_analytics(es, config) -> None:
     """Run only the analytics methods selected for this module."""
+    LOGGER.debug("Running run_data_analytics")
     methods = get_module_methods(config, DATA_ANALYTICS_MODULE)
     if "ps" in methods:
         run_check_snapshots(es, config)
@@ -157,6 +162,7 @@ def run_data_analytics(es, config) -> None:
 
 def main():
     """Run the index statistics command-line program."""
+    LOGGER.debug("Running main")
     config = ArgParser(ArgParser.INDICES_STATISTICS).get_config()
     run_statistics_script(
         run_data_analytics,
