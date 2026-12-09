@@ -1,0 +1,53 @@
+{
+  "dynamic": "strict",
+  "properties": {
+    "@timestamp": {"type": "date"},
+    "cluster_uuid": {"type": "keyword"},
+    "index": {"type": "keyword"},
+    "data_stream": {
+      "properties": {
+        "type": {"type": "keyword"},
+        "dataset": {"type": "keyword"},
+        "namespace": {"type": "keyword"}
+      }
+    },
+    "state": {"type": "keyword"},
+    "state_details": {"type": "keyword"},
+    "rollover_alias": {"type": "keyword"},
+    "alias": {"type": "keyword"},
+    "alias_found": {"type": "boolean"},
+    "is_write_index": {"type": "boolean"},
+    "rollover_date": {"type": "date", "format": "epoch_millis"},
+    "rollover_date_as_string": {"type": "date"},
+    "creation_date": {"type": "date", "format": "epoch_millis"},
+    "creation_date_as_string": {"type": "date"},
+    "pri_store_size_in_mb": {"type": "long"},
+    "store_size_in_mb": {"type": "long"},
+    "fields_count": {"type": "integer"},
+    "docs_count": {"type": "long"},
+    "timestamp_min": {"type": "date", "format": "epoch_millis"},
+    "timestamp_min_as_string": {"type": "date"},
+    "timestamp_max": {"type": "date", "format": "epoch_millis"},
+    "timestamp_max_as_string": {"type": "date"},
+    "time_range": {"type": "double"},
+    "timestamp_range_hours": {"type": "double"},
+    "timestamp_range_days": {"type": "double"},
+    "log_size_avg_in_kb": {"type": "double"},
+    "docs_per_hour": {"type": "double"},
+    "mb_per_hour": {"type": "double"},
+    "last_update": {"type": "date"},
+    "last_seen": {"type": "date"},
+    "rename_pattern": {"type": "keyword"},
+    "rename_replacement": {"type": "keyword"},
+    "latest_snapshot": {"type": "keyword"}
+  },
+  "runtime": {
+    "application": {
+      "type": "keyword",
+      "script": {
+        "source": "def value = params._source['application'];\nif (value == null || value == '') {\n    value = params._source[params.application_field];\n}\nif (value == null || value == '') {\n    value = params._source['data_stream.dataset'];\n}\nif (value == null || value == '') {\n    def stream = params._source['data_stream'];\n    if (stream instanceof Map) {\n        value = stream['dataset'];\n    }\n}\nif (value == null || value == '') {\n    value = params._source['dataset'];\n}\nif (value != null && value != '') {\n    emit(value);\n} else {\n    emit('undefined');\n}",
+        "params": {"application_field": "application"}
+      }
+    }
+  }
+}

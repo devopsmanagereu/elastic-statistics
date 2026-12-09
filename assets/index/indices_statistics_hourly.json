@@ -1,0 +1,26 @@
+{
+  "dynamic": "strict",
+  "properties": {
+    "@timestamp": {"type": "date"},
+    "cluster_uuid": {"type": "keyword"},
+    "index": {"type": "keyword"},
+    "data_stream": {
+      "properties": {
+        "type": {"type": "keyword"},
+        "dataset": {"type": "keyword"},
+        "namespace": {"type": "keyword"}
+      }
+    },
+    "docs_count": {"type": "long"},
+    "avg_log_size_in_mb": {"type": "double"}
+  },
+  "runtime": {
+    "application": {
+      "type": "keyword",
+      "script": {
+        "source": "def value = params._source['application'];\nif (value == null || value == '') {\n    value = params._source[params.application_field];\n}\nif (value == null || value == '') {\n    value = params._source['data_stream.dataset'];\n}\nif (value == null || value == '') {\n    def stream = params._source['data_stream'];\n    if (stream instanceof Map) {\n        value = stream['dataset'];\n    }\n}\nif (value == null || value == '') {\n    value = params._source['dataset'];\n}\nif (value != null && value != '') {\n    emit(value);\n} else {\n    emit('undefined');\n}",
+        "params": {"application_field": "application"}
+      }
+    }
+  }
+}

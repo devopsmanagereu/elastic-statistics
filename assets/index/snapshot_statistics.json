@@ -1,0 +1,31 @@
+{
+  "dynamic": "strict",
+  "properties": {
+    "@timestamp": {"type": "date"},
+    "cluster_uuid": {"type": "keyword"},
+    "last_update": {"type": "date"},
+    "last_seen": {"type": "date"},
+    "state": {"type": "keyword"},
+    "snapshot_name": {"type": "keyword"},
+    "snapshot_uuid": {"type": "keyword"},
+    "repository_name": {"type": "keyword"},
+    "repository_type": {"type": "keyword"},
+    "repository_priority": {"type": "integer"},
+    "es_version": {"type": "keyword"},
+    "es_version_id": {"type": "long"},
+    "created_at": {"type": "date"},
+    "finished_at": {"type": "date"},
+    "duration_ms": {"type": "long"},
+    "snapshot_state": {"type": "keyword"},
+    "total_indices": {"type": "integer"},
+    "total_shards": {"type": "integer"},
+    "successful_shards": {"type": "integer"},
+    "failed_shards": {"type": "integer"},
+    "include_global_state": {"type": "boolean"},
+    "slm_policy": {"type": "keyword"},
+    "indices": {"type": "keyword"},
+    "feature_states": {"type": "keyword"},
+    "total_size_in_bytes": {"type": "long"},
+    "index_details": {"type": "object", "enabled": false}
+  }
+}
