@@ -7,6 +7,7 @@ import subprocess
 import sys
 
 from action_registry import DATA_ANALYTICS_MODULE
+from action_registry import DELETE_ALL_ASSETS_MODULE
 from action_registry import INDICES_STATISTICS_MODULE
 from action_registry import SETUP_MODULE
 from action_registry import SNAPSHOT_STATISTICS_MODULE
@@ -27,7 +28,7 @@ MODULE_SCRIPTS = {
     UPGRADES_MODULE: "upgrades.py",
 }
 SETUP_ENDPOINTS = frozenset(
-    ("setup", "setup_elasticsearch", "setup_kibana", "delete_all_assets")
+    (SETUP_MODULE, "setup_elasticsearch", "setup_kibana", DELETE_ALL_ASSETS_MODULE)
 )
 
 
@@ -53,10 +54,10 @@ def run_script(script_name: str, arguments: Sequence[str]) -> None:
 def run_explicit_module(module_name: str, arguments: Sequence[str]) -> int:
     """Run one module selected as the first Docker command argument."""
     LOGGER.debug("Running run_explicit_module")
-    if module_name == "setup":
+    if module_name == SETUP_MODULE:
         run_script(MODULE_SCRIPTS[SETUP_MODULE], arguments)
         return 0
-    if module_name in {"setup_elasticsearch", "setup_kibana", "delete_all_assets"}:
+    if module_name in SETUP_ENDPOINTS:
         run_script(MODULE_SCRIPTS[SETUP_MODULE], (module_name, *arguments))
         return 0
     run_script(MODULE_SCRIPTS[module_name], arguments)
@@ -64,7 +65,7 @@ def run_explicit_module(module_name: str, arguments: Sequence[str]) -> int:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """Run an explicit module or every statistics module selected by ``MODULES``."""
+    """Run an explicit module or the commands selected by ``MODULES``."""
     LOGGER.debug("Running main")
     arguments = list(sys.argv[1:] if argv is None else argv)
     if arguments[:1] and arguments[0] in {
@@ -73,6 +74,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         UPGRADES_MODULE,
     }:
         return run_explicit_module(arguments[0], arguments[1:])
+
+    modules, remaining_arguments = ArgParser.get_module_selection(arguments)
+    if DELETE_ALL_ASSETS_MODULE in modules:
+        if modules != {DELETE_ALL_ASSETS_MODULE: None}:
+            raise ConfigurationError(
+                "Select delete_all_assets on its own and without a method list."
+            )
+        return run_explicit_module(DELETE_ALL_ASSETS_MODULE, remaining_arguments)
 
     config = ArgParser(ArgParser.INDICES_STATISTICS, argv=arguments).get_config()
     special_modules = {SETUP_MODULE, UPGRADES_MODULE}.intersection(config["modules"])

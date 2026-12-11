@@ -3,13 +3,20 @@
 from dataclasses import dataclass, field
 from datetime import datetime
 import logging
-from typing import Any, Mapping
+from typing import Any, Mapping, TypedDict
 
 from BaseStatistics import BaseStatistics
 from BaseStatistics import normalize_datetime_to_utc
 
 
 LOGGER = logging.getLogger(__name__)
+
+
+class SnapshotFeatureState(TypedDict):
+    """A snapshotted feature and the indices that belong to it."""
+
+    feature_name: str
+    indices: list[str]
 
 
 def _parse_datetime(value: Any) -> datetime | None:
@@ -48,7 +55,7 @@ class SnapshotStatistics(BaseStatistics):
     include_global_state: bool = False
     slm_policy: str | None = None
     indices: list[str] = field(default_factory=list)
-    feature_states: list[str] = field(default_factory=list)
+    feature_states: list[SnapshotFeatureState] = field(default_factory=list)
     total_size_in_bytes: int = 0
     index_details: dict[str, dict[str, Any]] = field(default_factory=dict)
 
@@ -89,7 +96,10 @@ class SnapshotStatistics(BaseStatistics):
             include_global_state=bool(source.get("include_global_state", False)),
             slm_policy=source.get("slm_policy"),
             indices=list(source.get("indices", [])),
-            feature_states=list(source.get("feature_states", [])),
+            feature_states=[
+                {"feature_name": state, "indices": []} if isinstance(state, str) else state
+                for state in source.get("feature_states") or []
+            ],
             total_size_in_bytes=int(source.get("total_size_in_bytes", 0)),
             index_details={
                 str(index_name): dict(details)

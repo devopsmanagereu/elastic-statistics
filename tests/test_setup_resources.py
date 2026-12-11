@@ -484,6 +484,12 @@ def test_create_snapshot_statistics_index_uses_the_configured_name():
     assert SNAPSHOT_STATISTICS_MAPPINGS["properties"]["total_size_in_bytes"] == {
         "type": "long"
     }
+    assert SNAPSHOT_STATISTICS_MAPPINGS["properties"]["feature_states"] == {
+        "properties": {
+            "feature_name": {"type": "keyword"},
+            "indices": {"type": "keyword"},
+        }
+    }
     assert SNAPSHOT_STATISTICS_MAPPINGS["properties"]["index_details"] == {
         "type": "object",
         "enabled": False,

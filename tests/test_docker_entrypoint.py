@@ -1,10 +1,12 @@
 """Unit tests for module dispatch in the common Docker entrypoint."""
 
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
 import entrypoint
+from common import ConfigurationError
 
 
 @pytest.mark.unit
@@ -27,27 +29,8 @@ def test_runner_dispatches_selected_modules_in_required_order():
 def test_entrypoint_forwards_arguments_to_every_selected_module(monkeypatch):
     """Verify selected module runners receive the original CLI options in order."""
     calls = []
-
-    class StubParser:
-        """Return parsed module selections without consulting environment settings."""
-
-        INDICES_STATISTICS = "indices_statistics"
-
-        def __init__(self, profile, argv):
-            assert profile == self.INDICES_STATISTICS
-            assert argv == [
-                "--modules",
-                "indices_statistics,snapshot_statistics,data_analytics[analysis1]",
-            ]
-
-        def get_config(self):
-            return {
-                "modules": {
-                    "indices_statistics": None,
-                    "snapshot_statistics": None,
-                    "data_analytics": ("analysis1",),
-                }
-            }
+    monkeypatch.setenv("PYTHON_DOTENV_DISABLED", "1")
+    monkeypatch.setenv("MODULES", "indices_statistics")
 
     def record_subprocess(command, *, check):
         calls.append((command, check))
@@ -56,8 +39,12 @@ def test_entrypoint_forwards_arguments_to_every_selected_module(monkeypatch):
     arguments = [
         "--modules",
         "indices_statistics,snapshot_statistics,data_analytics[analysis1]",
+        "--host", "https://source.example.test",
+        "--port", "9200",
+        "--username", "test-user",
+        "--password", "test-password",
+        "--s3-repository-name", "test-repository",
     ]
-    monkeypatch.setattr(entrypoint, "ArgParser", StubParser)
     monkeypatch.setattr(entrypoint.subprocess, "run", record_subprocess)
 
     assert entrypoint.main(arguments) == 0
@@ -68,6 +55,53 @@ def test_entrypoint_forwards_arguments_to_every_selected_module(monkeypatch):
     ]
     assert all(command[2:] == arguments for command, _ in calls)
     assert all(check is True for _, check in calls)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("environment_modules", "selector_arguments"),
+    (
+        ("delete_all_assets", []),
+        ("indices_statistics", ["--modules=delete_all_assets"]),
+    ),
+)
+def test_entrypoint_dispatches_selected_asset_deletion(
+    monkeypatch, tmp_path, environment_modules, selector_arguments
+):
+    """Verify the module selector invokes only the existing asset deletion endpoint."""
+    monkeypatch.setenv("PYTHON_DOTENV_DISABLED", "1")
+    monkeypatch.setenv("MODULES", environment_modules)
+    runner = Mock()
+    monkeypatch.setattr(entrypoint.subprocess, "run", runner)
+    setup_arguments = ["--backup-assets", str(tmp_path)] if selector_arguments else []
+
+    assert entrypoint.main([*selector_arguments, *setup_arguments]) == 0
+    runner.assert_called_once_with(
+        [
+            entrypoint.sys.executable,
+            str(entrypoint.SOURCE_DIRECTORY / "setup.py"),
+            "delete_all_assets",
+            *setup_arguments,
+        ],
+        check=True,
+    )
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "modules", ("delete_all_assets,snapshot_statistics", "delete_all_assets[ps]")
+)
+def test_entrypoint_rejects_mixed_asset_deletion_selection(monkeypatch, modules):
+    """Reject deletion selections that would mix asset removal with other work."""
+    monkeypatch.setenv("PYTHON_DOTENV_DISABLED", "1")
+    monkeypatch.setenv("MODULES", modules)
+    runner = Mock()
+    monkeypatch.setattr(entrypoint.subprocess, "run", runner)
+
+    with pytest.raises(ConfigurationError, match="Select delete_all_assets on its own"):
+        entrypoint.main([])
+
+    runner.assert_not_called()
 
 
 @pytest.mark.unit

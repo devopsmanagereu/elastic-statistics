@@ -63,6 +63,7 @@ class ElasticsearchClientWithSnapshotResponse(BulkRecordingClient):
                     "duration_in_millis": 60_000,
                     "state": "SUCCESS",
                     "indices": ["logs-000001", "logs-000002"],
+                    "feature_states": [{"feature_name": "kibana", "indices": [".kibana-000001"]}],
                     "index_details": {
                         "logs-000001": {
                             "shard_count": 1,
@@ -148,6 +149,9 @@ def test_collect_snapshot_statistics_reads_all_snapshots_from_all_repositories()
         assert request["index"] == "snapshot-statistics"
         assert request["document"]["cluster_uuid"] == "cluster-uuid"
         assert request["document"]["indices"] == ["logs-000001", "logs-000002"]
+        assert request["document"]["feature_states"] == [
+            {"feature_name": "kibana", "indices": [".kibana-000001"]}
+        ]
         assert request["document"]["total_size_in_bytes"] == 11993
         assert request["document"]["index_details"]["logs-000002"] == {
             "shard_count": 1,

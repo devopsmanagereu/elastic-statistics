@@ -72,6 +72,13 @@ uv run python src/setup.py setup_kibana
 uv run python src/setup.py delete_all_assets
 ```
 
+To remove the application's assets through the entrypoint, set `MODULES` to
+`delete_all_assets` on its own:
+
+```bash
+MODULES=delete_all_assets uv run python src/entrypoint.py
+```
+
 `setup_elasticsearch` does not create S3 snapshot repositories; those are
 managed by the Elasticsearch administrator. The full setup and
 `setup_kibana` require `INDICES_STATISTICS_KIBANA_HOST` and

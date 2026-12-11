@@ -240,6 +240,24 @@ def test_snapshot_statistics_serializes_all_date_fields_as_utc_iso_8601():
 
 
 @pytest.mark.unit
+def test_snapshot_statistics_reads_legacy_feature_state_names():
+    """Retain feature names from previously stored keyword values."""
+    statistics = SnapshotStatistics.from_source({
+        "@timestamp": "2026-01-01T00:00:00Z",
+        "cluster_uuid": "cluster-uuid",
+        "snapshot_name": "daily-snapshot",
+        "snapshot_uuid": "snapshot-uuid",
+        "repository_name": "repository",
+        "repository_type": "fs",
+        "feature_states": ["kibana"],
+    })
+
+    assert statistics.to_document()["feature_states"] == [
+        {"feature_name": "kibana", "indices": []}
+    ]
+
+
+@pytest.mark.unit
 def test_run_log_serializes_all_date_fields_as_utc_iso_8601():
     """Verify run-log timestamps use the same common storage format."""
     prague_time = datetime(

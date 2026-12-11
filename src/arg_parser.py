@@ -240,6 +240,14 @@ class ArgParser:
     SETUP = "setup"
     SETUP_ELASTICSEARCH = "setup_elasticsearch"
     SETUP_KIBANA = "setup_kibana"
+    MODULES_FIELD = ConfigField(
+        key="modules",
+        environment_variable="MODULES",
+        flags=("-m", "--modules"),
+        help_text="Comma-separated modules with optional method lists.",
+        default="indices_statistics",
+        converter=parse_modules,
+    )
     RUNTIME_FIELDS = (
         ConfigField(
             key="indices_statistics_index_name",
@@ -480,14 +488,7 @@ class ArgParser:
             default=(),
             converter=parse_name_patterns,
         ),
-        ConfigField(
-            key="modules",
-            environment_variable="MODULES",
-            flags=("-m", "--modules"),
-            help_text="Comma-separated modules with optional method lists.",
-            default="indices_statistics",
-            converter=parse_modules,
-        ),
+        MODULES_FIELD,
         ConfigField(
             key="s3_repository_name",
             environment_variable="S3_REPOSITORY_NAME",
@@ -538,6 +539,18 @@ class ArgParser:
         self.profile = profile
         self.argv = argv
         self.dotenv_path = dotenv_path
+
+    @classmethod
+    def get_module_selection(
+        cls, argv: Sequence[str]
+    ) -> tuple[dict[str, tuple[str, ...] | None], list[str]]:
+        """Parse the module selector and leave command-specific options to its runner."""
+        LOGGER.debug("Running ArgParser.get_module_selection")
+        load_dotenv(override=False)
+        parser = argparse.ArgumentParser(add_help=False)
+        cls.MODULES_FIELD.add_to(parser)
+        selection, remaining_arguments = parser.parse_known_args(argv)
+        return selection.modules, remaining_arguments
 
     @classmethod
     def get_environment_value(cls, key: str) -> Any:

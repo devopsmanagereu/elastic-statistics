@@ -24,7 +24,12 @@
     "include_global_state": {"type": "boolean"},
     "slm_policy": {"type": "keyword"},
     "indices": {"type": "keyword"},
-    "feature_states": {"type": "keyword"},
+    "feature_states": {
+      "properties": {
+        "feature_name": {"type": "keyword"},
+        "indices": {"type": "keyword"}
+      }
+    },
     "total_size_in_bytes": {"type": "long"},
     "index_details": {"type": "object", "enabled": false}
   }
