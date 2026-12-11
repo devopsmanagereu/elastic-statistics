@@ -75,6 +75,7 @@ class SnapshotStatistics(BaseStatistics):
         return cls(
             timestamp=timestamp,
             cluster_uuid=str(source["cluster_uuid"]),
+            statistics_version=source.get("statistics_version"),
             last_update=_parse_datetime(source.get("last_update")),
             last_seen=_parse_datetime(source.get("last_seen")),
             snapshot_name=str(source["snapshot_name"]),

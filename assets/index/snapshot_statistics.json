@@ -2,6 +2,7 @@
   "dynamic": "strict",
   "properties": {
     "@timestamp": {"type": "date"},
+    "statistics_version": {"type": "keyword"},
     "cluster_uuid": {"type": "keyword"},
     "last_update": {"type": "date"},
     "last_seen": {"type": "date"},

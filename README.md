@@ -164,12 +164,18 @@ object was found in the source cluster. Their `last_update` is refreshed at the
 same time. If an object disappears in a later run, its state becomes `deleted`
 while both timestamps preserve its last observed values.
 
-When `ELASTIC_STATISTICS_LOG` is configured, every setup, index, snapshot, and
-data analytics run also stores its application `version`. Before collection and
-analytics runs, the application compares the current version with the last
-successful run and applies all missing, ordered migration functions from
-[`upgrades.py`](src/upgrades.py). A failed run is not used as an upgrade
-baseline, so its upgrades are retried safely on the next run.
+Every document written to the primary, hourly, snapshot, and run-log indices
+stores the application release from `pyproject.toml` in `statistics_version`.
+When moving from `0.16.0` to `0.17.0`, stop the `0.16.0` writers and run
+`uv run python src/entrypoint.py upgrades` with the destination cluster settings.
+The upgrade updates rollover templates and moves `version` to `statistics_version`
+in existing documents across the configured statistics indices, including old
+rollover generations. It preserves any `statistics_version` already present.
+Setup and collection also check for this migration before writing documents.
+
+After the schema upgrade, the application uses `statistics_version` from the last
+successful run to select later versioned upgrades when `ELASTIC_STATISTICS_LOG`
+is configured. A failed run is not used as an upgrade baseline.
 
 Both the primary and hourly statistics documents contain index metadata. For a
 regular index, the first segment is the prefix, the last is the ILM sequence

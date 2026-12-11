@@ -20,7 +20,7 @@ class RunLog:
     started: datetime
     ended: datetime
     module: str
-    version: str
+    statistics_version: str
     result: str
     result_detail: str | None = None
 

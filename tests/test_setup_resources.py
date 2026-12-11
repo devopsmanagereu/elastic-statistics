@@ -2,7 +2,7 @@
 
 from copy import deepcopy
 import json
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import pytest
 
@@ -128,6 +128,7 @@ def test_ilm_setup_creates_policy_template_and_initial_write_index(
     created = client.indices.create.call_args.kwargs
     assert created["index"] == "statistics-000001"
     assert created["aliases"] == {"statistics": {"is_write_index": True}}
+    assert created["mappings"]["properties"]["statistics_version"] == {"type": "keyword"}
     assert created["settings"] == {
         **SINGLE_NODE_INDEX_SETTINGS,
         "index.lifecycle.name": "statistics-policy",
@@ -144,7 +145,7 @@ def test_ilm_setup_creates_policy_template_and_initial_write_index(
 
 @pytest.mark.unit
 def test_ilm_setup_preserves_write_index_after_rollover():
-    """Repeated setup validates all generations and never re-creates generation one."""
+    """Upgrade existing log generations once and keep the current write alias."""
     client = Mock()
     client.indices.exists_alias.return_value = True
     client.indices.get_alias.return_value = {
@@ -155,7 +156,12 @@ def test_ilm_setup_preserves_write_index_after_rollover():
     configuration["settings"]["index"]["lifecycle"] = {
         "name": "statistics-policy", "rollover_alias": "statistics",
     }
-    client.indices.get.side_effect = lambda *, index: {index: deepcopy(configuration)}
+    properties = configuration["mappings"]["properties"]
+    properties["version"] = properties.pop("statistics_version")
+    existing_indices = {
+        index: deepcopy(configuration) for index in client.indices.get_alias.return_value
+    }
+    client.indices.get.side_effect = lambda *, index: {index: existing_indices[index]}
 
     for _ in range(2):
         setup_script.create_or_validate_statistics_index(
@@ -169,6 +175,14 @@ def test_ilm_setup_preserves_write_index_after_rollover():
         "statistics-000002", "statistics-000003",
         "statistics-000002", "statistics-000003",
     ]
+    assert client.indices.put_mapping.call_args_list == [
+        call(index=index, properties={"statistics_version": {"type": "keyword"}})
+        for index in existing_indices
+    ]
+    for existing_configuration in existing_indices.values():
+        assert existing_configuration["mappings"]["properties"]["version"] == {
+            "type": "keyword"
+        }
 
 
 @pytest.mark.unit
@@ -278,6 +292,7 @@ def test_create_hourly_index_uses_the_hourly_mapping_when_missing():
     ]
     assert HOURLY_INDICES_STATISTICS_MAPPINGS["properties"] == {
         "@timestamp": {"type": "date"},
+        "statistics_version": {"type": "keyword"},
         "cluster_uuid": {"type": "keyword"},
         "index": {"type": "keyword"},
         "data_stream": {
@@ -500,7 +515,8 @@ def test_create_snapshot_statistics_index_uses_the_configured_name():
     assert INDICES_STATISTICS_MAPPINGS["properties"]["last_seen"] == {
         "type": "date"
     }
-    assert RUN_LOG_MAPPINGS["properties"]["version"] == {"type": "keyword"}
+    assert RUN_LOG_MAPPINGS["properties"]["statistics_version"] == {"type": "keyword"}
+    assert "version" not in RUN_LOG_MAPPINGS["properties"]
     assert RUN_LOG_MAPPINGS["properties"]["module"] == {"type": "keyword"}
     assert RUN_LOG_MAPPINGS["properties"]["@timestamp"] == {"type": "date"}
 
@@ -1184,7 +1200,7 @@ def test_setup_main_selects_the_standalone_kibana_endpoint(monkeypatch):
         (
             setup_script.setup_kibana,
             expected_config,
-            {"record_run": True, "module_name": "setup"},
+            {"record_run": True, "run_upgrades": True, "module_name": "setup"},
         )
     ]
 
@@ -1217,6 +1233,6 @@ def test_delete_all_assets_main_disables_run_logging(monkeypatch):
         (
             setup_script.delete_all_assets,
             {"indices_statistics_log": "statistics-run-log"},
-            {"record_run": False, "module_name": "setup"},
+            {"record_run": False, "run_upgrades": False, "module_name": "setup"},
         )
     ]

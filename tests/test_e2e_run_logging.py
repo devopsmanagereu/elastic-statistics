@@ -140,7 +140,7 @@ def test_not_e2e():
     assert "known failure" in by_test["test_expected_failure"]["result_detail"]
     for doc in documents:
         assert doc["module"].startswith("e2e:")
-        assert doc["version"]
+        assert doc["statistics_version"]
         assert doc["@timestamp"] == doc["started"]
         assert datetime.fromisoformat(doc["started"]) <= datetime.fromisoformat(doc["ended"])
     assert (pytester.path / "log-client-closed").exists()

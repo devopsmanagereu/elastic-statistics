@@ -5,6 +5,7 @@ from base64 import b64encode
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from fnmatch import fnmatchcase
+from functools import cache
 import json
 import logging
 from pathlib import Path
@@ -472,11 +473,16 @@ def get_log_level(config: Config) -> int:
         ) from error
 
 
-def index_document(es_client, target_index, statistics: BaseStatistics, doc_id=None):
-    """Index any shared statistics model as an Elasticsearch document."""
+def index_document(
+    es_client, target_index, statistics: BaseStatistics, doc_id=None, *, operation="index"
+) -> None:
+    """Stage a statistics model with the application version writing the document."""
     LOGGER.debug("Running index_document")
+    document = statistics.to_document()
+    document["statistics_version"] = get_application_version()
     queue_document(
-        es_client, target_index, statistics.to_document(), doc_id or statistics.document_id
+        es_client, target_index, document, doc_id or statistics.document_id,
+        operation=operation, replace=operation == "update",
     )
 
 
@@ -487,11 +493,7 @@ def bulk_index_documents(
     LOGGER.debug("Running bulk_index_documents")
     with bulk_write_session(es_client):
         for target_index, statistics in documents:
-            queue_document(
-                es_client, target_index, statistics.to_document(), statistics.document_id,
-                operation=operation,
-                replace=operation == "update",
-            )
+            index_document(es_client, target_index, statistics, operation=operation)
 
 
 def update_last_seen_and_bulk_index(
@@ -524,6 +526,7 @@ def index_run_log(es_client, target_index: str, run_log: RunLog, config=None) ->
         )
 
 
+@cache
 def get_application_version() -> str:
     """Read the application version declared in the project metadata."""
     LOGGER.debug("Running get_application_version")
@@ -557,26 +560,36 @@ def get_last_successful_run_version(es_client, log_index: str) -> str | None:
     hits = response.get("hits", {}).get("hits", [])
     if not hits:
         return None
-    version = hits[0].get("_source", {}).get("version")
+    version = hits[0].get("_source", {}).get("statistics_version")
     # Run logs created before versioning identify a pre-upgrade baseline.
     return str(version) if version else "0.0.0"
 
 
 def run_pending_upgrades(es_client, config: Config) -> None:
-    """Apply every upgrade after the last successful run up to this version."""
+    """Apply schema upgrades, then any upgrades after the last successful run."""
     LOGGER.debug("Running run_pending_upgrades")
+    current_version = get_application_version()
+    current_key = version_key(current_version)
+    versioned_upgrades = []
+    for upgrade_version, upgrade_script in get_upgrade_scripts():
+        upgrade_key = version_key(upgrade_version)
+        if upgrade_key > current_key:
+            continue
+        if getattr(upgrade_script, "before_version_lookup", False):
+            upgrade_script(es_client, config)
+        else:
+            versioned_upgrades.append((upgrade_key, upgrade_version, upgrade_script))
+
     log_index = config.get("indices_statistics_log")
     if not log_index:
         return
 
-    current_version = get_application_version()
     previous_version = get_last_successful_run_version(es_client, str(log_index))
     if previous_version is None:
         LOGGER.info("No previous successful run was found; no upgrades are needed.")
         return
 
     previous_key = version_key(previous_version)
-    current_key = version_key(current_version)
     if previous_key >= current_key:
         if previous_key > current_key:
             LOGGER.warning(
@@ -587,11 +600,10 @@ def run_pending_upgrades(es_client, config: Config) -> None:
             )
         return
 
-    for upgrade_version, upgrade_script in sorted(
-        get_upgrade_scripts(), key=lambda item: version_key(item[0])
+    for upgrade_key, upgrade_version, upgrade_script in sorted(
+        versioned_upgrades, key=lambda item: item[0]
     ):
-        upgrade_key = version_key(upgrade_version)
-        if previous_key < upgrade_key <= current_key:
+        if previous_key < upgrade_key:
             LOGGER.info(
                 "Running upgrade %s: %s",
                 upgrade_version,
@@ -744,7 +756,7 @@ def run_statistics_script(
                         started=started,
                         ended=datetime.now(UTC),
                         module=module_name or run_method.__module__,
-                        version=get_application_version(),
+                        statistics_version=get_application_version(),
                         result=result,
                         result_detail=result_detail,
                     ),

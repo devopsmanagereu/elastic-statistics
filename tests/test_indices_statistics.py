@@ -16,6 +16,7 @@ from elasticsearch9 import exceptions
 from IndexStatistics import IndexStatistics
 from common import ensure_index_exists
 from common import format_collection_for_report
+from common import get_application_version
 from common import STATISTICS_CLIENT_CONFIG_KEY, update_last_seen_and_bulk_index
 
 from indices_statistics import (
@@ -215,6 +216,7 @@ def test_process_non_deleted_indices_marks_missing_objects_deleted_without_dates
                     "cluster_uuid": "cluster-uuid",
                     "index": "logs-000001",
                     "state": "indexing_complete",
+                    "statistics_version": "0.0.0",
                     "last_seen": previous_last_seen,
                     "last_update": previous_last_update,
                 },
@@ -226,6 +228,7 @@ def test_process_non_deleted_indices_marks_missing_objects_deleted_without_dates
 
     document = client.operations[1]["script"]["params"]["document"]
     assert document["state"] == "deleted"
+    assert document["statistics_version"] == get_application_version()
     assert document["last_seen"] == "2026-01-02T00:00:00Z"
     assert document["last_update"] == "2026-01-03T00:00:00Z"
 
@@ -920,6 +923,7 @@ def test_log_to_hourly_index_writes_mapping_compatible_documents_with_timestamp_
             "@timestamp": "2026-01-01T00:00:00Z",
             "cluster_uuid": "cluster-uuid",
             "index": "logs-000001",
+            "statistics_version": get_application_version(),
             "data_stream": {
                 "type": "logs",
                 "dataset": "web",
@@ -938,6 +942,7 @@ def test_log_to_hourly_index_writes_mapping_compatible_documents_with_timestamp_
             "@timestamp": "2026-01-01T01:00:00Z",
             "cluster_uuid": "cluster-uuid",
             "index": "logs-000001",
+            "statistics_version": get_application_version(),
             "data_stream": {
                 "type": "logs",
                 "dataset": "web",
@@ -985,6 +990,7 @@ def test_log_to_hourly_index_copies_regular_index_metadata():
         "@timestamp": "2026-01-01T00:00:00Z",
         "cluster_uuid": "cluster-uuid",
         "index": "logs-checkout-production-000001",
+        "statistics_version": get_application_version(),
         "docs_count": 5,
         "avg_log_size_in_mb": 40.0,
         "prefix": "logs",

@@ -9,6 +9,7 @@ import pytest
 from bulk_test_support import BulkRecordingClient, decode_bulk, isolated_bulk_directory
 
 from BaseStatistics import BaseStatistics
+from common import get_application_version
 from common import index_document
 from IndexStatistics import IndexStatistics
 from RunLog import RunLog
@@ -194,7 +195,10 @@ def test_index_document_supports_snapshot_statistics():
     assert isinstance(statistics, BaseStatistics)
     assert client.request == {
         "index": "snapshot-statistics",
-        "document": statistics.to_document(),
+        "document": {
+            **statistics.to_document(),
+            "statistics_version": get_application_version(),
+        },
         "id": "cluster-uuid#repository#daily-snapshot",
     }
     assert client.request["document"]["@timestamp"] == "2026-01-01T00:00:00Z"
@@ -274,7 +278,7 @@ def test_run_log_serializes_all_date_fields_as_utc_iso_8601():
         started=prague_time,
         ended=prague_time,
         module="indices_statistics",
-        version="0.0.0",
+        statistics_version="0.0.0",
         result="ok",
     )
 

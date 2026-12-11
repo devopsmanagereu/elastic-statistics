@@ -3,7 +3,7 @@
 import logging
 from datetime import UTC, datetime
 from io import BytesIO
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 from urllib.error import HTTPError
 
 import pytest
@@ -11,6 +11,7 @@ import pytest
 from bulk_test_support import BulkRecordingClient, decode_bulk, isolated_bulk_directory
 
 import common
+import upgrades
 from common import ConfigurationError
 from common import create_elasticsearch_client
 from common import create_kibana_client
@@ -640,7 +641,8 @@ def test_run_statistics_script_records_warnings_in_the_optional_run_log(monkeypa
 
     assert statistics_client.requests[0]["index"] == "statistics-runs"
     document = statistics_client.requests[0]["document"]
-    assert document["version"] == common.get_application_version()
+    assert document["statistics_version"] == common.get_application_version()
+    assert "version" not in document
     assert document["module"] == __name__
     assert document["@timestamp"] == document["started"]
     assert document["result"] == "warning"
@@ -756,7 +758,7 @@ def test_run_pending_upgrades_executes_each_missing_version_in_order(monkeypatch
         def search(self, **kwargs):
             """Return the latest successful run document."""
             self.search_request = kwargs
-            return {"hits": {"hits": [{"_source": {"version": "0.5.0"}}]}}
+            return {"hits": {"hits": [{"_source": {"statistics_version": "0.5.0"}}]}}
 
     executed_versions = []
 
@@ -806,4 +808,121 @@ def test_get_last_successful_run_version_uses_a_legacy_baseline_without_version(
     assert (
         get_last_successful_run_version(StatisticsClient(), "statistics-runs")
         == "0.0.0"
+    )
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("log_index", ["statistics-runs", None])
+def test_upgrade_0_17_0_migrates_existing_indices_before_version_lookup(monkeypatch, log_index):
+    """Update aliases and plain indices even without a configured run log."""
+    monkeypatch.setattr(common, "get_application_version", lambda: "0.17.0")
+    client = Mock()
+    version_mapping = {"type": "keyword"}
+    mappings = {
+        "statistics": {"dynamic": "strict", "properties": {}},
+        "hourly-000001": {"dynamic": "strict", "properties": {"version": version_mapping}},
+        "snapshots": {"dynamic": "strict", "properties": {"statistics_version": version_mapping}},
+    }
+    if log_index:
+        mappings["statistics-runs-000002"] = {
+            "dynamic": "strict", "properties": {"version": version_mapping},
+            "_meta": {"owner": "elastic-statistics"},
+        }
+    client.indices.get_mapping.return_value = {
+        index: {"mappings": mapping} for index, mapping in mappings.items()
+    }
+    client.indices.exists.return_value = True
+    client.search.return_value = {"hits": {"hits": [{"_source": {"statistics_version": "0.16.0"}}]}}
+    template = {
+        "index_patterns": ["hourly-*"],
+        "template": {
+            "settings": {"index.lifecycle.rollover_alias": "hourly"},
+            "mappings": {"dynamic": "strict", "properties": {"version": version_mapping}},
+        },
+    }
+
+    def get_template(*, name):
+        """Only the hourly destination has a rollover template in this fixture."""
+        definitions = [{"name": name, "index_template": template}] if name == "hourly-template" else []
+        return {"index_templates": definitions}
+
+    def put_mapping(*, index, properties=None, meta=None):
+        """Apply mapping changes for the next migration pass."""
+        if properties:
+            mappings[index]["properties"].update(properties)
+        if meta:
+            mappings[index]["_meta"] = meta
+
+    client.indices.get_index_template.side_effect = get_template
+    client.indices.put_mapping.side_effect = put_mapping
+    client.options.return_value = client
+    client.update_by_query.return_value = {
+        "timed_out": False, "failures": [], "version_conflicts": 0, "updated": 1,
+    }
+    config = {
+        "indices_statistics_index_name": "statistics",
+        "indices_statistics_hourly_index_name": "hourly",
+        "snapshot_statistics_index_name": "snapshots",
+        "indices_statistics_log": log_index,
+        "log_hourly": False,
+    }
+
+    run_pending_upgrades(client, config)
+    run_pending_upgrades(client, config)
+
+    expected_names = ("statistics", "hourly", "snapshots") + ((log_index,) if log_index else ())
+    assert client.indices.get_mapping.call_args.kwargs["index"] == expected_names
+    assert client.indices.put_mapping.call_args_list[0] == call(
+        index="statistics", properties={"statistics_version": version_mapping}
+    )
+    expected_rewrites = ["hourly-000001"]
+    if log_index:
+        expected_rewrites.append("statistics-runs-000002")
+        assert mappings["statistics-runs-000002"]["_meta"]["owner"] == "elastic-statistics"
+        method_names = [name for name, _, _ in client.mock_calls]
+        assert method_names.index("update_by_query") < method_names.index("search")
+    else:
+        client.search.assert_not_called()
+    assert [request.kwargs["index"] for request in client.update_by_query.call_args_list] == expected_rewrites
+    for request in client.update_by_query.call_args_list:
+        assert request.kwargs["conflicts"] == "abort"
+        assert request.kwargs["refresh"] is True
+        script = request.kwargs["script"]["source"]
+        assert "ctx._source.remove('version')" in script
+        assert "ctx._source.statistics_version = previousVersion" in script
+    client.indices.put_index_template.assert_called_once_with(name="hourly-template", body=template)
+    assert template["template"]["mappings"]["properties"] == {"statistics_version": version_mapping}
+    assert template["template"]["settings"] == {"index.lifecycle.rollover_alias": "hourly"}
+
+
+@pytest.mark.unit
+def test_upgrade_0_17_0_keeps_a_failed_rename_pending(monkeypatch):
+    """A partial update must fail the upgrade so the next run can retry it."""
+    monkeypatch.setattr(common, "get_application_version", lambda: "0.17.0")
+    client = Mock()
+    client.indices.get_mapping.return_value = {
+        "statistics-runs-000001": {"mappings": {
+            "dynamic": "strict",
+            "properties": {"version": {"type": "keyword"}, "statistics_version": {"type": "keyword"}},
+        }},
+    }
+    client.indices.get_index_template.return_value = {"index_templates": []}
+    client.options.return_value = client
+    client.update_by_query.side_effect = [
+        {"timed_out": False, "failures": [{"cause": "failure"}], "version_conflicts": 0},
+        {"timed_out": False, "failures": [], "version_conflicts": 0, "updated": 1},
+    ]
+    config = {"indices_statistics_log": "statistics-runs"}
+    client.indices.exists.return_value = False
+
+    with pytest.raises(RuntimeError, match="did not complete for statistics-runs-000001"):
+        run_pending_upgrades(client, config)
+    client.indices.put_mapping.assert_not_called()
+    client.search.assert_not_called()
+
+    run_pending_upgrades(client, config)
+
+    assert client.update_by_query.call_count == 2
+    client.indices.put_mapping.assert_called_once_with(
+        index="statistics-runs-000001", meta={upgrades.STATISTICS_VERSION_MIGRATION: True}
     )

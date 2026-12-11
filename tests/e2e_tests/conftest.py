@@ -59,7 +59,7 @@ def record_test_run(item, reports) -> None:
             started=started,
             ended=datetime.fromtimestamp(reports[-1].stop, UTC),
             module=f"e2e:{item.nodeid}",
-            version=get_application_version(),
+            statistics_version=get_application_version(),
             result=result,
             result_detail="\n".join(details) or "PASSED",
         ),

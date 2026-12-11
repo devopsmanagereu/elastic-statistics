@@ -38,6 +38,7 @@ class BaseStatistics(ABC):
     cluster_uuid: str
     last_update: datetime | None = None
     last_seen: datetime | None = None
+    statistics_version: str | None = None
 
     @property
     @abstractmethod

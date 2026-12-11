@@ -15,6 +15,7 @@ INDEX_STATISTICS_DOCUMENT_FIELDS = frozenset(
     {
         "@timestamp",
         "cluster_uuid",
+        "statistics_version",
         "last_update",
         "last_seen",
         "index",
@@ -179,6 +180,7 @@ class IndexStatistics(BaseStatistics):
             index=source["index"],
             timestamp=timestamp,
             cluster_uuid=source["cluster_uuid"],
+            statistics_version=source.get("statistics_version"),
             data_stream=_parse_data_stream(source.get("data_stream")),
             index_metadata={
                 field_name: field_value

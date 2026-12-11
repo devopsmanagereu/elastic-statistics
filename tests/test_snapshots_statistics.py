@@ -7,6 +7,7 @@ import pytest
 from bulk_test_support import BulkRecordingClient, decode_bulk, isolated_bulk_directory
 
 from common import STATISTICS_CLIENT_CONFIG_KEY
+from common import get_application_version
 from snapshots_statistics import collect_snapshot_statistics
 from snapshots_statistics import mark_missing_snapshots_as_deleted
 from snapshots_statistics import run_snapshot_statistics
@@ -148,6 +149,7 @@ def test_collect_snapshot_statistics_reads_all_snapshots_from_all_repositories()
     for request in statistics_client.requests:
         assert request["index"] == "snapshot-statistics"
         assert request["document"]["cluster_uuid"] == "cluster-uuid"
+        assert request["document"]["statistics_version"] == get_application_version()
         assert request["document"]["indices"] == ["logs-000001", "logs-000002"]
         assert request["document"]["feature_states"] == [
             {"feature_name": "kibana", "indices": [".kibana-000001"]}

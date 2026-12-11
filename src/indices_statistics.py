@@ -15,6 +15,7 @@ from bulk_writer import bulk_write_session, queue_document
 from common import (
     bulk_index_documents,
     ensure_index_exists,
+    get_application_version,
     get_cluster_uuid,
     get_statistics_elasticsearch_client,
     is_name_selected,
@@ -487,6 +488,7 @@ def log_to_hourly_index(es_client, index_statistics: IndexStatistics, hourly_res
             if index_statistics.data_stream is not None:
                 hourly_document['data_stream'] = index_statistics.data_stream
             hourly_document.update(index_statistics.index_metadata)
+            hourly_document['statistics_version'] = get_application_version()
             queue_document(
                 es_client, hourly_index_name, hourly_document,
                 get_hourly_document_id(index_statistics, timestamp),

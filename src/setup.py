@@ -869,6 +869,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         run_method,
         config,
         record_run=endpoint_name != "delete_all_assets",
+        run_upgrades=endpoint_name != "delete_all_assets",
         module_name="setup",
     )
 

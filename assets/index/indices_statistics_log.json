@@ -5,7 +5,7 @@
     "started": {"type": "date"},
     "ended": {"type": "date"},
     "module": {"type": "keyword"},
-    "version": {"type": "keyword"},
+    "statistics_version": {"type": "keyword"},
     "result": {"type": "keyword"},
     "result_detail": {"type": "text"}
   }
