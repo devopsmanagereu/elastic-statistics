@@ -14,6 +14,6 @@ tests/test_report/
 
 .idea/
 
-src/.env.custom
+src/.env
 assets/backup/
 bulk/

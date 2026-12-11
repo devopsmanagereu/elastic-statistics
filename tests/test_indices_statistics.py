@@ -4,6 +4,8 @@ These tests intentionally have no Elasticsearch client or environment setup.
 """
 
 from datetime import datetime, timezone
+import logging
+from unittest.mock import Mock, call
 
 import pytest
 
@@ -90,6 +92,10 @@ class ElasticsearchClientWithDeniedIndexSettings(BulkRecordingClient):
     def get_settings(self, *, index: str):
         """Raise the configured error while reading the target index settings."""
         raise self.error
+
+    def get_mapping(self, *, index: str) -> dict:
+        """Return a timestamp mapping so settings lookup is attempted."""
+        return {index: {"mappings": {"properties": {"@timestamp": {"type": "date"}}}}}
 
     def search(self, **_kwargs) -> dict:
         """Return an empty statistics-index search response."""
@@ -416,6 +422,10 @@ def test_process_all_cluster_indices_enriches_existing_documents_with_data_strea
             """Return an unused settings response for the existing index."""
             return {index: {"settings": {"index": {}}}}
 
+        def get_mapping(self, *, index):
+            """Declare the timestamp field on the backing index."""
+            return {index: {"mappings": {"properties": {"@timestamp": {"type": "date"}}}}}
+
     class StatisticsClient(BulkRecordingClient):
         """Return one existing document and record its enrichment write."""
 
@@ -596,7 +606,11 @@ def test_get_index_stats_allows_an_ilm_policy_without_a_rollover_alias():
 
         def get_mapping(self, *, index):
             """Return a minimal mapping for the requested index."""
-            return {index: {"mappings": {"properties": {}}}}
+            return {index: {"mappings": {"properties": {"@timestamp": {"type": "date"}}}}}
+
+        def search(self, **_kwargs):
+            """Return no matches for the empty index."""
+            return {"hits": {"hits": []}}
 
     class StatisticsClient(BulkRecordingClient):
         """Capture the final statistics document written by the collector."""
@@ -691,7 +705,11 @@ def test_get_index_stats_sets_rollover_date_only_after_rollover_completes(
 
         def get_mapping(self, *, index):
             """Return the minimal mapping required by index collection."""
-            return {index: {"mappings": {"properties": {}}}}
+            return {index: {"mappings": {"properties": {"@timestamp": {"type": "date"}}}}}
+
+        def search(self, **_kwargs):
+            """Return no matches for the empty index."""
+            return {"hits": {"hits": []}}
 
     class StatisticsClient(BulkRecordingClient):
         """Capture the serialized statistics document."""
@@ -1092,6 +1110,64 @@ def test_process_all_cluster_indices_records_api_errors_in_the_statistics_docume
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize(
+    ("mapping", "timestamp_hits"),
+    [
+        ({"properties": {"@timestamp": {"type": "date"}}}, [{"_id": "1"}]),
+        ({"properties": {"@timestamp": {"type": "date"}}}, []),
+        ({}, []),
+    ],
+)
+def test_get_index_stats_checks_for_timestamp_values(caplog, mapping, timestamp_hits):
+    """Run timestamp aggregations only when a source document matches the exists query."""
+    index = "logs-app-000001"
+    source = Mock()
+    source.indices.get_mapping.return_value = {index: {"mappings": mapping}}
+    source.ilm.explain_lifecycle.return_value = {"indices": {index: {"managed": False}}}
+    source.search.side_effect = [
+        {"hits": {"hits": timestamp_hits}},
+        {"aggregations": {"timestamp_stats": {
+            "min": 1767225600000,
+            "max": 1767225600000,
+            "min_as_string": "2026-01-01T00:00:00Z",
+            "max_as_string": "2026-01-01T00:00:00Z",
+        }}},
+    ]
+    statistics = IndexStatistics.from_source(statistics_hit(index, "no_lifecycle")["_source"])
+    storage = ElasticsearchClientWithBulkRequest()
+
+    with caplog.at_level(logging.INFO, logger="indices_statistics"):
+        get_index_stats(
+            source,
+            storage,
+            statistics,
+            index_aliases_object=[],
+            index_settings={index: {"settings": {"index": {"creation_date": "1767225600000"}}}},
+            index_stats_from_cat=("1", "1", "1"),
+            is_new=True,
+            config={"indices_statistics_index_name": "indices_statistics", "log_hourly": False},
+        )
+
+    expected_calls = [call(
+        index=index,
+        query={"exists": {"field": "@timestamp"}},
+        size=1,
+        source=False,
+        terminate_after=1,
+        track_total_hits=False,
+    )]
+    if timestamp_hits:
+        expected_calls.append(call(
+            index=index, size=0, aggs={"timestamp_stats": {"stats": {"field": "@timestamp"}}}
+        ))
+        assert storage.bulk_body[1]["timestamp_min"] == 1767225600000
+    else:
+        assert "timestamp_min" not in storage.bulk_body[1]
+        assert f"Index {index} has no documents with @timestamp." in caplog.messages
+    assert source.search.call_args_list == expected_calls
+
+
+@pytest.mark.unit
 def test_runner_defers_writes_until_all_indices_and_hourly_buckets_are_processed(monkeypatch):
     """One run shares the staging queue across status, metrics, and hourly writes."""
     import indices_statistics
@@ -1116,6 +1192,9 @@ def test_runner_defers_writes_until_all_indices_and_hourly_buckets_are_processed
         def get_settings(self, *, index):
             return {}
 
+        def get_mapping(self, *, index):
+            return {index: {"mappings": {"properties": {"@timestamp": {"type": "date"}}}}}
+
     class Storage:
         def __init__(self):
             self.indices = self
@@ -1136,7 +1215,10 @@ def test_runner_defers_writes_until_all_indices_and_hourly_buckets_are_processed
                 "items": [{next(iter(item)): {"status": 200}} for item in lines[::2]],
             }
 
-    def collect_metrics(source, storage, statistics, aliases, settings, counts, is_new, config, target, data_stream):
+    def collect_metrics(
+        source, storage, statistics, aliases, settings, counts, is_new, config, target,
+        data_stream,
+    ):
         # Collection callbacks append both metrics and hourly writes to the same run.
         processed.append(statistics.index)
         update_last_seen_and_bulk_index(

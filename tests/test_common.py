@@ -280,6 +280,31 @@ def test_kibana_client_sends_json_with_basic_authentication(monkeypatch):
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize(("host", "port", "expected_url"), (
+    ("https://host.example.test/kibana/", "443",
+     "https://host.example.test:443/kibana/api/status"),
+    ("http://[::1]/tools/kibana", "5601",
+     "http://[::1]:5601/tools/kibana/api/status"),
+))
+def test_kibana_status_request_uses_the_configured_base_path(
+    monkeypatch, host, port, expected_url,
+):
+    """Use the configured proxy path and port in the actual HTTP request."""
+    open_request = Mock(return_value=BytesIO(b'{"version":{"number":"9.5.0"}}'))
+    monkeypatch.setattr(common, "urlopen", open_request)
+    client = create_kibana_client(connection_config(
+        indices_statistics_kibana_host=host,
+        indices_statistics_kibana_port=port,
+    ))
+
+    client.request_json("GET", "/api/status")
+
+    request = open_request.call_args.args[0]
+    assert request.get_method() == "GET"
+    assert request.full_url == expected_url
+
+
+@pytest.mark.unit
 def test_kibana_client_exposes_http_status_for_missing_resources(monkeypatch):
     """Verify setup can distinguish an absent Kibana object from other failures."""
     # setup (init)
