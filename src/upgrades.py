@@ -88,6 +88,11 @@ def update_statistics_version_templates(
                 continue
             properties["statistics_version"] = version_mapping
             properties.pop("version", None)
+            # Elasticsearch returns these timestamps on GET but rejects them on PUT.
+            for field in (
+                "created_date", "created_date_millis", "modified_date", "modified_date_millis"
+            ):
+                template.pop(field, None)
             indices.put_index_template(name=definition["name"], body=template)
 
 

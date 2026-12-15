@@ -835,6 +835,12 @@ def test_upgrade_0_17_0_migrates_existing_indices_before_version_lookup(monkeypa
     client.search.return_value = {"hits": {"hits": [{"_source": {"statistics_version": "0.16.0"}}]}}
     template = {
         "index_patterns": ["hourly-*"],
+        "version": 7,
+        "_meta": {"created_date": "user-defined"},
+        "created_date": "2024-01-01T00:00:00.000Z",
+        "created_date_millis": 1704067200000,
+        "modified_date": "2025-01-01T00:00:00.000Z",
+        "modified_date_millis": 1735689600000,
         "template": {
             "settings": {"index.lifecycle.rollover_alias": "hourly"},
             "mappings": {"dynamic": "strict", "properties": {"version": version_mapping}},
@@ -890,9 +896,21 @@ def test_upgrade_0_17_0_migrates_existing_indices_before_version_lookup(monkeypa
         script = request.kwargs["script"]["source"]
         assert "ctx._source.remove('version')" in script
         assert "ctx._source.statistics_version = previousVersion" in script
-    client.indices.put_index_template.assert_called_once_with(name="hourly-template", body=template)
-    assert template["template"]["mappings"]["properties"] == {"statistics_version": version_mapping}
-    assert template["template"]["settings"] == {"index.lifecycle.rollover_alias": "hourly"}
+    client.indices.put_index_template.assert_called_once_with(
+        name="hourly-template",
+        body={
+            "index_patterns": ["hourly-*"],
+            "version": 7,
+            "_meta": {"created_date": "user-defined"},
+            "template": {
+                "settings": {"index.lifecycle.rollover_alias": "hourly"},
+                "mappings": {
+                    "dynamic": "strict",
+                    "properties": {"statistics_version": version_mapping},
+                },
+            },
+        },
+    )
 
 
 @pytest.mark.unit
