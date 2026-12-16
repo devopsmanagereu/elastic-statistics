@@ -128,6 +128,14 @@ def parse_ilm_policy(value: str) -> dict[str, Any] | None:
     return body
 
 
+def validate_migration_index(name: str) -> None:
+    """Keep migration targets and metadata lookups limited to literal names."""
+    if not isinstance(name, str) or not name.strip() or name == "_all" or any(
+        c in name for c in ",*?[]:<> "
+    ):
+        raise ConfigurationError(f"Expected a single index or alias, received {name!r}.")
+
+
 def parse_modules(value: str | Sequence[str]) -> dict[str, tuple[str, ...] | None]:
     """Parse ``MODULES`` into ordered module names and optional method selections."""
     LOGGER.debug("Running parse_modules")
@@ -171,13 +179,16 @@ def parse_modules(value: str | Sequence[str]) -> dict[str, tuple[str, ...] | Non
             raise ConfigurationError(f"MODULES defines {module_name!r} more than once.")
         if module_name == MIGRATE_MODULE:
             parts = tuple(part.strip() for part in method_expression[:-1].split(";"))
+            if len(definitions) == 1 and parts in (("deleted",), ("docs_count_zero",)):
+                modules[module_name] = parts
+                continue
             if len(definitions) != 1 or len(parts) != 3 or parts[0] != "indices":
                 raise ConfigurationError(
-                    "Select migrate[indices;<old_index>;<new_index>] on its own."
+                    "Select migrate[deleted], migrate[docs_count_zero] or "
+                    "migrate[indices;<old_index>;<new_index>] on its own."
                 )
             for name in parts[1:]:
-                if not name or name == "_all" or any(c in name for c in ",*?[]:<> "):
-                    raise ConfigurationError(f"Expected a single index or alias, received {name!r}.")
+                validate_migration_index(name)
             if parts[1] == parts[2]:
                 raise ConfigurationError("Migration source and destination must be different.")
             modules[module_name] = parts
@@ -260,7 +271,10 @@ class ArgParser:
         key="modules",
         environment_variable="MODULES",
         flags=("-m", "--modules"),
-        help_text="Comma-separated modules or migrate[indices;<old_index>;<new_index>].",
+        help_text=(
+            "Comma-separated modules or one migration: migrate[deleted], "
+            "migrate[docs_count_zero], migrate[indices;<old_index>;<new_index>]."
+        ),
         default="indices_statistics",
         converter=parse_modules,
     )
@@ -614,7 +628,7 @@ class ArgParser:
         if self.profile == self.UPGRADES:
             return "Upgrade stored statistics and optionally the configured Kibana assets."
         if self.profile == self.MIGRATE:
-            return "Copy primary statistics to a new index and recalculate document IDs."
+            return "Migrate stored index states or copy statistics to a new index."
         return "Create Elasticsearch statistics indices and Kibana dashboards."
 
     def _fields(self) -> tuple[ConfigField, ...]:

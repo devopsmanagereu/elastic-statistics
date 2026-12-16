@@ -15,10 +15,16 @@ pytestmark = pytest.mark.unit
 SELECTOR = "migrate[indices;old;new]"
 
 
-@pytest.mark.parametrize("argv", [[SELECTOR], ["-m", SELECTOR], []])
-def test_migration_dispatch(monkeypatch, argv):
+@pytest.mark.parametrize(("selector", "selection"), [
+    (SELECTOR, ("indices", "old", "new")),
+    ("migrate[deleted]", ("deleted",)),
+    ("migrate[docs_count_zero]", ("docs_count_zero",)),
+])
+@pytest.mark.parametrize("mode", ["positional", "option", "environment"])
+def test_migration_dispatch(monkeypatch, selector, selection, mode):
+    argv = {"positional": [selector], "option": ["-m", selector], "environment": []}[mode]
     monkeypatch.setenv("PYTHON_DOTENV_DISABLED", "1")
-    monkeypatch.setenv("MODULES", "indices_statistics" if argv else SELECTOR)
+    monkeypatch.setenv("MODULES", "indices_statistics" if argv else selector)
     monkeypatch.setenv("ELASTIC_USERNAME", "user")
     monkeypatch.setenv("ELASTIC_PASSWORD", "password")
     runner = Mock()
@@ -27,7 +33,7 @@ def test_migration_dispatch(monkeypatch, argv):
     script, arguments = runner.call_args.args
     assert script == "migrate.py"
     config = ArgParser(ArgParser.MIGRATE, argv=arguments).get_config()
-    assert config["modules"] == {"migrate": ("indices", "old", "new")}
+    assert config["modules"] == {"migrate": selection}
 
 
 @pytest.mark.parametrize("selector", [
@@ -35,6 +41,8 @@ def test_migration_dispatch(monkeypatch, argv):
     "migrate[indices;old;]", "migrate[indices;old;old]", "migrate[snapshots;old;new]",
     "migrate[indices;old;new;extra]", "migrate[indices,old,new]", "migrate[indices;*;new]",
     "migrate[indices;old;_all]", SELECTOR + ",indices_statistics",
+    "migrate[deleted;old;new]", "migrate[docs_count_zero;]", "migrate[deleted,docs_count_zero]",
+    "migrate[deleted],indices_statistics", "indices_statistics,migrate[docs_count_zero]",
 ])
 def test_invalid_selector(selector):
     with pytest.raises(ConfigurationError):
@@ -194,3 +202,113 @@ def test_checks_final_count(migration):
     client.count.side_effect = [{"count": n, "_shards": {"failed": 0}} for n in (1, 0)]
     with pytest.raises(RuntimeError, match="Expected 1 documents in new, found 0"):
         migrate.run_migrate(client, config)
+
+
+def state_hit(name, cluster="local", generation=1):
+    return {
+        "_index": f"statistics-{generation:06d}", "_id": f"{cluster}#{name}",
+        "_seq_no": 0, "_primary_term": 4,
+        "_source": {"index": name, "cluster_uuid": cluster},
+    }
+
+
+def state_migration(migration, method, hits):
+    client, scan, config = migration
+    config.update(modules=parse_modules(f"migrate[{method}]"), indices_statistics_index_name="stats")
+    scan.return_value = iter(hits)
+
+    def bulk(*, operations):
+        return {"errors": False, "items": [
+            {"update": {"status": 200}} for _ in decode_bulk(operations)[::2]
+        ]}
+
+    client.bulk.side_effect = bulk
+    collection = Mock()
+    collection.info.return_value = {"cluster_uuid": "local"}
+    return collection, client, config
+
+
+def test_deleted_updates_all_clusters_in_place_only_changing_state(migration):
+    hits = [state_hit("one"), state_hit("two", cluster="other", generation=2)]
+    collection, client, config = state_migration(migration, "deleted", hits)
+    migrate.run_migrate(collection, config)
+    assert not collection.mock_calls
+    migrate.scan.assert_called_once_with(
+        client, index="stats", query={"query": {"term": {"state": "deleted_from_cluster"}}},
+        source=False, seq_no_primary_term=True, allow_partial_search_results=False,
+    )
+    lines = decode_bulk(client.bulk.call_args.kwargs["operations"])
+    assert lines[::2] == [
+        {"update": {"_index": h["_index"], "_id": h["_id"], "if_seq_no": 0, "if_primary_term": 4}}
+        for h in hits
+    ]
+    assert lines[1::2] == [{"doc": {"state": "deleted"}}] * 2
+
+
+def test_docs_count_zero_uses_collection_metadata_and_skips_foreign_records(migration):
+    hits = [
+        state_hit("old"), state_hit("current", generation=2), state_hit("missing"),
+        state_hit("foreign", cluster="other"), state_hit("legacy", cluster=None),
+    ]
+    collection, client, config = state_migration(migration, "docs_count_zero", hits)
+    collection.indices.get.return_value = {
+        "old": {"aliases": {"logs": {"is_write_index": False}}},
+        "current": {"aliases": {"logs": {"is_write_index": True}}},
+        "legacy": {"aliases": {}},
+    }
+    migrate.run_migrate(collection, config)
+    assert migrate.scan.call_args.kwargs["query"] == {"query": {"term": {"state": "docs_count_zero"}}}
+    assert collection.indices.get.call_args.kwargs["index"] == ["old", "current", "missing", "legacy"]
+    collection.info.assert_called_once_with()
+    client.indices.get.assert_not_called()
+    lines = decode_bulk(client.bulk.call_args.kwargs["operations"])
+    assert [action["update"]["_id"] for action in lines[::2]] == [
+        "local#old", "local#current", "local#missing", "None#legacy",
+    ]
+    assert lines[1::2] == [
+        {"doc": {"state": "indexing_complete", "is_write_index": False}},
+        {"doc": {"state": "is_write_index", "is_write_index": True}},
+        {"doc": {"state": "deleted", "is_write_index": False}},
+        {"doc": {"state": "indexing_complete", "is_write_index": False}},
+    ]
+
+
+def test_write_index_resolution_includes_single_target_aliases_and_data_streams():
+    collection = Mock()
+    collection.indices.get.return_value = {
+        "single": {"aliases": {"one": {}}},
+        "shared": {"aliases": {"many": {}}},
+        "first": {"aliases": {}, "data_stream": "events"},
+        "last": {"aliases": {}, "data_stream": "events"},
+    }
+    collection.indices.get_alias.return_value = {
+        "single": {"aliases": {"one": {}}},
+        "shared": {"aliases": {"many": {}}},
+        "not-in-batch": {"aliases": {"many": {}}},
+    }
+    collection.indices.get_data_stream.return_value = {"data_streams": [
+        {"name": "events", "indices": [{"index_name": "first"}, {"index_name": "last"}]},
+    ]}
+    assert migrate.current_index_states(collection, ["single", "shared", "first", "last"]) == {
+        "single": "is_write_index", "shared": "indexing_complete",
+        "first": "indexing_complete", "last": "is_write_index",
+    }
+
+
+def test_docs_count_zero_metadata_failure_does_not_mark_indices_deleted(migration, monkeypatch):
+    monkeypatch.setattr(migrate, "METADATA_BATCH_SIZE", 1)
+    collection, client, config = state_migration(
+        migration, "docs_count_zero", [state_hit("missing"), state_hit("restricted")]
+    )
+    collection.indices.get.side_effect = [{}, PermissionError("forbidden")]
+    with pytest.raises(PermissionError, match="forbidden"):
+        migrate.run_migrate(collection, config)
+    client.bulk.assert_not_called()
+
+
+@pytest.mark.parametrize("method", ["deleted", "docs_count_zero"])
+def test_empty_state_migration_writes_nothing(migration, method):
+    collection, client, config = state_migration(migration, method, [])
+    migrate.run_migrate(collection, config)
+    client.bulk.assert_not_called()
+    collection.indices.get.assert_not_called()

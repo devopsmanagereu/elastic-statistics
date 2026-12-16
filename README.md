@@ -216,6 +216,37 @@ It uses the numeric bounds only to compute `time_range`. The migration removes
 `timestamp_range_hours` from document sources. Existing concrete indices retain
 their old field definitions until they are retired or reindexed.
 
+### Migrate legacy index states in place
+
+Run each migration separately against `INDICES_STATISTICS_INDEX_NAME`. Both
+commands update the original documents across all rollover generations and
+preserve their IDs, timestamps and measured statistics.
+
+```bash
+uv run python src/entrypoint.py 'migrate[deleted]'
+uv run python src/entrypoint.py 'migrate[docs_count_zero]'
+```
+
+`migrate[deleted]` changes only `state` from `deleted_from_cluster` to
+`deleted` for every cluster in the statistics index.
+
+`migrate[docs_count_zero]` checks records with state `docs_count_zero` against
+the monitored cluster (`ELASTIC_HOST`). It skips records with a different
+`cluster_uuid` and treats missing or blank UUIDs as local. When multiple
+clusters share storage, run this command once per monitored cluster. Start
+with the cluster that produced any legacy records without a UUID.
+
+| Monitored index | New state | `is_write_index` |
+| --- | --- | --- |
+| Write index for an alias or data stream | `is_write_index` | `true` |
+| Other existing index | `indexing_complete` | `false` |
+| Missing index | `deleted` | `false` |
+
+Use credentials that can read the monitored indices' metadata. Collection
+filters do not limit these migrations. Both commands use conditional bulk
+updates so concurrent changes cause a version conflict. Repeating a command
+processes only records that still have the legacy state.
+
 ### Migrate primary index statistics to a new index
 
 Use `migrate[indices;<old_indices_statistics_index>;<new_indices_statistics_index>]`

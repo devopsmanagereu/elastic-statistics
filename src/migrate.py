@@ -1,11 +1,13 @@
-"""Copy primary index statistics to the current schema and recompute document IDs."""
+"""Copy primary index statistics or migrate legacy states in place."""
 
+from collections import Counter
+from itertools import batched
 import logging
 
 from elasticsearch9.helpers import scan
 
 from action_registry import MIGRATE_MODULE
-from arg_parser import ArgParser
+from arg_parser import ArgParser, validate_migration_index
 from bulk_writer import bulk_write_session
 from common import (
     ConfigurationError,
@@ -25,6 +27,8 @@ from setup import (
 
 
 LOGGER = logging.getLogger(__name__)
+# Bound the length of metadata request URLs even for long, escaped names.
+METADATA_BATCH_SIZE = 16
 
 
 def convert_index_statistics(source, config):
@@ -100,12 +104,8 @@ def prepare_destination(client, source, destination, config, mappings, document_
     return existing
 
 
-def run_migrate(es_client, config):
+def migrate_indices(es_client, config, source, destination):
     """Stage documents from all clusters and submit create-only bulk requests."""
-    selection = config["modules"].get(MIGRATE_MODULE)
-    if not selection:
-        raise ConfigurationError("Specify migrate[indices;<old_index>;<new_index>].")
-    _, source, destination = selection
     client = get_statistics_elasticsearch_client(es_client, config)
     mappings = mappings_with_index_metadata(INDICES_STATISTICS_MAPPINGS, config)
     expected = refreshed_count(client, source)
@@ -147,6 +147,113 @@ def run_migrate(es_client, config):
             f"Expected {existing + expected} documents in {destination}, found {actual}."
         )
     LOGGER.info("Migrated %d documents from %s to %s", expected, source, destination)
+
+
+def current_index_states(es_client, names):
+    """Resolve concrete indices, explicit and implicit write aliases, and backing indices."""
+    for name in names:
+        validate_migration_index(name)
+    indices = es_client.indices
+    metadata = indices.get(
+        index=list(dict.fromkeys(names)), features="aliases", expand_wildcards="none",
+        ignore_unavailable=True, allow_no_indices=True,
+    )
+    writers = set()
+    implicit = set()
+    streams = set()
+    for name, info in metadata.items():
+        if info.get("data_stream"):
+            streams.add(info["data_stream"])
+        for alias, settings in info["aliases"].items():
+            if settings.get("is_write_index") is True:
+                writers.add(name)
+            elif settings.get("is_write_index") is None:
+                implicit.add(alias)
+
+    # An unflagged alias writes only when it has a single target across the cluster.
+    for aliases in batched(implicit, METADATA_BATCH_SIZE):
+        targets = indices.get_alias(name=aliases, expand_wildcards="all")
+        counts = Counter(alias for item in targets.values() for alias in item["aliases"])
+        for name, item in targets.items():
+            if any(counts[alias] == 1 for alias in item["aliases"]):
+                writers.add(name)
+    if streams:
+        response = indices.get_data_stream(name=sorted(streams))
+        for stream in response["data_streams"]:
+            writers.add(stream["indices"][-1]["index_name"])
+    return {
+        name: "is_write_index" if name in writers else "indexing_complete"
+        for name in metadata
+    }
+
+
+def local_statistics(hits, cluster_uuid):
+    """Include legacy hits with no UUID and leave stats from other clusters alone."""
+    skipped = 0
+    for hit in hits:
+        uuid = hit["_source"].get("cluster_uuid")
+        if uuid is None or uuid == cluster_uuid or (isinstance(uuid, str) and not uuid.strip()):
+            yield hit
+        else:
+            skipped += 1
+    if skipped:
+        LOGGER.info("Skipped %d records from other clusters", skipped)
+
+
+def docs_count_zero_updates(es_client, hits):
+    """Reconcile the legacy state against the monitored cluster in bounded batches."""
+    local_hits = local_statistics(hits, get_cluster_uuid(es_client))
+    for batch in batched(local_hits, METADATA_BATCH_SIZE):
+        names = [hit["_source"].get("index") for hit in batch]
+        states = current_index_states(es_client, names)
+        for hit, name in zip(batch, names, strict=True):
+            state = states.get(name, "deleted")
+            yield hit, {"state": state, "is_write_index": state == "is_write_index"}
+
+
+def migrate_states(es_client, config, old_state):
+    """Update matching hits in their original generation without replacing the source."""
+    client = get_statistics_elasticsearch_client(es_client, config)
+    target = config["indices_statistics_index_name"]
+    validate_migration_index(target)
+    check_cluster = old_state == "docs_count_zero"
+    client.indices.refresh(index=target)
+    hits = scan(
+        client, index=target, query={"query": {"term": {"state": old_state}}},
+        source=["index", "cluster_uuid"] if check_cluster else False,
+        seq_no_primary_term=True, allow_partial_search_results=False,
+    )
+    if check_cluster:
+        updates = docs_count_zero_updates(es_client, hits)
+    else:
+        updates = ((hit, {"state": "deleted"}) for hit in hits)
+
+    counts = Counter()
+    with bulk_write_session(client, config) as writer:
+        for hit, patch in updates:
+            writer.add(
+                "update", hit["_index"], patch, hit["_id"],
+                if_seq_no=hit["_seq_no"], if_primary_term=hit["_primary_term"],
+            )
+            counts[patch["state"]] += 1
+    if counts:
+        client.indices.refresh(index=target)
+    LOGGER.info("Migrated %d %s records in %s: %s", counts.total(), old_state, target, dict(counts))
+
+
+def run_migrate(es_client, config):
+    """Run a single explicitly selected migration."""
+    match config["modules"].get(MIGRATE_MODULE):
+        case ("indices", source, destination):
+            migrate_indices(es_client, config, source, destination)
+        case ("deleted",):
+            migrate_states(es_client, config, "deleted_from_cluster")
+        case ("docs_count_zero",):
+            migrate_states(es_client, config, "docs_count_zero")
+        case _:
+            raise ConfigurationError(
+                "Specify migrate[deleted], migrate[docs_count_zero] or migrate[indices;<old_index>;<new_index>]."
+            )
 
 
 def main():

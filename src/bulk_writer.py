@@ -62,7 +62,7 @@ class BulkWriter:
 
     def add(
         self, operation, target_index, document, document_id=None, *,
-        replace=False, require_alias=False,
+        replace=False, require_alias=False, if_seq_no=None, if_primary_term=None,
     ):
         """Append one complete create, index or update operation without sending it."""
         LOGGER.debug("Running BulkWriter.add")
@@ -75,6 +75,10 @@ class BulkWriter:
             metadata["require_alias"] = True
         if document_id is not None:
             metadata["_id"] = document_id
+        if if_seq_no is not None or if_primary_term is not None:
+            if if_seq_no is None or if_primary_term is None:
+                raise ValueError("Conditional writes require both if_seq_no and if_primary_term")
+            metadata.update(if_seq_no=if_seq_no, if_primary_term=if_primary_term)
         payload = {"doc": document} if operation == "update" else document
         if operation == "update" and replace:
             # Statistics are complete models. Replacing the source also removes
