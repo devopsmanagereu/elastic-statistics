@@ -226,14 +226,19 @@ The source includes all clusters and rollover generations, regardless of
 collection filters. The module uses the current `IndexStatistics` model,
 recomputes each ID as `cluster_uuid#index`, and converts historical sizes to
 bytes. It preserves the original `statistics_version`, falling back to the old
-`version` field when present. Hourly statistics, snapshots and run logs are
-outside this command's scope.
+`version` field when present. Migration skips the legacy `hourly_logs` field.
+Hourly statistics, snapshots and run logs are outside this command's scope.
+
+For missing, null or blank `cluster_uuid` values, migration reads `GET /` once
+from the monitored cluster (`ELASTIC_HOST`) and uses its UUID for both the
+document and its ID. Existing UUIDs are preserved. If statistics storage is
+separate, point `ELASTIC_HOST` at the cluster that produced the legacy records.
 
 A missing destination is created with the current mapping and metadata settings.
 With `INDICES_STATISTICS_ILM_POLICY` set, it is created as a rollover alias.
 For an existing destination, the command checks all generations for ID conflicts
 and adds missing fields to the write index. Use the same metadata field names
-as the source. Missing identity fields, unmapped data, duplicate IDs and
+as the source. Missing index names, unmapped data, duplicate IDs and
 overlapping source and destination indices stop the migration before bulk writes.
 
 Bulk requests use `create` to prevent overwrites. The command verifies the

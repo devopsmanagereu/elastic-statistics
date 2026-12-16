@@ -97,6 +97,47 @@ def test_all_clusters_use_current_model_and_new_ids(migration):
     assert b["statistics_version"] == "0.17.0" and b["store_size_in_bytes"] == 345
 
 
+def test_missing_uuids_use_collection_cluster_once(migration):
+    client, scan, config = migration
+    collection = Mock()
+    collection.info.return_value = {"cluster_uuid": "monitored"}
+    legacy = hit(index="docker_logs-000084", hourly_logs=[{"docs_count": 42}])
+    del legacy["_source"]["cluster_uuid"]
+    scan.return_value = [
+        legacy, hit("other", index="docker_logs-000084"),
+        hit(None, index="docker_logs-000085"), hit("  ", index="docker_logs-000086"),
+    ]
+    client.count.return_value["count"] = 4
+    client.bulk.return_value["items"] *= 4
+
+    migrate.run_migrate(collection, config)
+
+    collection.info.assert_called_once_with()
+    client.info.assert_not_called()
+    assert "cluster_uuid" not in legacy["_source"]
+    lines = decode_bulk(client.bulk.call_args.kwargs["operations"])
+    assert "hourly_logs" not in lines[1]
+    assert legacy["_source"]["hourly_logs"] == [{"docs_count": 42}]
+    assert [action["create"]["_id"] for action in lines[::2]] == [
+        "monitored#docker_logs-000084", "other#docker_logs-000084",
+        "monitored#docker_logs-000085", "monitored#docker_logs-000086",
+    ]
+    assert [doc["cluster_uuid"] for doc in lines[1::2]] == [
+        "monitored", "other", "monitored", "monitored",
+    ]
+
+
+def test_missing_cluster_info_aborts_before_writing(migration):
+    client, scan, config = migration
+    scan.return_value = [hit("")]
+    collection = Mock()
+    collection.info.return_value = {}
+    with pytest.raises(ValueError, match="Elasticsearch did not return a cluster_uuid"):
+        migrate.run_migrate(collection, config)
+    client.indices.create.assert_not_called()
+    client.bulk.assert_not_called()
+
+
 def test_legacy_flat_stream_metadata():
     fields = {"type": "logs", "dataset": "sales", "namespace": "default"}
     source = hit(index=".ds-logs-sales-default-2025.10.10-000003", **fields)["_source"]
@@ -108,7 +149,7 @@ def test_legacy_flat_stream_metadata():
 
 @pytest.mark.parametrize(("invalid", "reason"), [
     (hit(), "Duplicate recalculated ID"),
-    (hit("b", cluster_uuid=""), "cluster_uuid"),
+    (hit("b", cluster_uuid=123), "cluster_uuid"),
     (hit("b", index=None), "index"),
     (hit("b", **{"@timestamp": None}), "@timestamp"),
     (hit("b", unknown="custom"), "Unmapped fields"),

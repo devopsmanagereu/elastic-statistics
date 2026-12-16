@@ -7,7 +7,12 @@ from elasticsearch9.helpers import scan
 from action_registry import MIGRATE_MODULE
 from arg_parser import ArgParser
 from bulk_writer import bulk_write_session
-from common import ConfigurationError, get_statistics_elasticsearch_client, run_statistics_script
+from common import (
+    ConfigurationError,
+    get_cluster_uuid,
+    get_statistics_elasticsearch_client,
+    run_statistics_script,
+)
 from IndexStatistics import IndexStatistics
 from indices_statistics import get_index_metadata
 from setup import (
@@ -25,6 +30,7 @@ LOGGER = logging.getLogger(__name__)
 def convert_index_statistics(source, config):
     """Normalize legacy fields while retaining the version that measured the index."""
     source = dict(source)
+    source.pop("hourly_logs", None)
     for field in ("cluster_uuid", "index"):
         if not isinstance(source.get(field), str) or not source[field].strip():
             raise ValueError(f"Missing or invalid {field}")
@@ -104,10 +110,19 @@ def run_migrate(es_client, config):
     mappings = mappings_with_index_metadata(INDICES_STATISTICS_MAPPINGS, config)
     expected = refreshed_count(client, source)
     document_ids = set()
+    fallback_cluster_uuid = None
     with bulk_write_session(client, config) as writer:
         for hit in scan(client, index=source):
             try:
-                statistics = convert_index_statistics(hit["_source"], config)
+                fields = hit["_source"]
+                uuid = fields.get("cluster_uuid")
+                if uuid is None or (isinstance(uuid, str) and not uuid.strip()):
+                    if fallback_cluster_uuid is None:
+                        # The monitored cluster may differ from statistics storage.
+                        fallback_cluster_uuid = get_cluster_uuid(es_client)
+                        LOGGER.info("Using cluster UUID %s for legacy documents", fallback_cluster_uuid)
+                    fields = {**fields, "cluster_uuid": fallback_cluster_uuid}
+                statistics = convert_index_statistics(fields, config)
                 document_id = statistics.document_id
                 if document_id in document_ids:
                     raise ValueError(f"Duplicate recalculated ID {document_id!r}")
