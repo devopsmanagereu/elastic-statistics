@@ -93,6 +93,7 @@ def test_log_setup_applies_the_policy_from_dotenv(dotenv_file):
         ArgParser.SETUP_ELASTICSEARCH, argv=[], dotenv_path=dotenv_file,
     ).get_config()
     client = Mock()
+    client.cluster.health.return_value = {"number_of_nodes": 1}
     client.indices.exists_alias.return_value = False
     client.indices.exists.return_value = False
 

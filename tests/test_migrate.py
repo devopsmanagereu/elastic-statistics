@@ -54,6 +54,7 @@ def hit(cluster="a", **fields):
 @pytest.fixture
 def migration(monkeypatch):
     client = Mock()
+    client.cluster.health.return_value = {"number_of_nodes": 1}
     client.indices.exists.return_value = False
     client.indices.refresh.return_value = {"_shards": {"failed": 0}}
     client.count.return_value = {"count": 1, "_shards": {"failed": 0}}

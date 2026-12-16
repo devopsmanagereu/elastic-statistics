@@ -1,4 +1,4 @@
-"""Verify all e2e statistics destinations retain ILM and zero replicas."""
+"""Verify all e2e statistics destinations use ILM and cluster-dependent replica counts."""
 
 import pytest
 
@@ -13,7 +13,7 @@ from test_setup import es_client, get_e2e_config
     ("indices_statistics_hourly_index_name", "indices_statistics_hourly_ilm_policy"),
     ("snapshot_statistics_index_name", "snapshot_statistics_ilm_policy"),
 ))
-def test_statistics_aliases_use_ilm_and_zero_replicas_after_rollover(
+def test_statistics_aliases_use_ilm_and_cluster_replica_count_after_rollover(
     es_client, name_key, policy_key,
 ):
     """Bootstrap and rolled-over generations must inherit the declared settings."""
@@ -39,9 +39,10 @@ def test_statistics_aliases_use_ilm_and_zero_replicas_after_rollover(
     indices_after_rollover = es_client.indices.get_alias(name=alias)
     assert indices_after_rollover[rollover["new_index"]]["aliases"][alias]["is_write_index"] is True
 
+    replicas = "0" if es_client.cluster.health()["number_of_nodes"] == 1 else "1"
     for name in indices_after_rollover:
         settings = es_client.indices.get_settings(index=name)[name]["settings"]["index"]
-        assert settings["number_of_replicas"] == "0"
+        assert settings["number_of_replicas"] == replicas
         assert settings["lifecycle"]["name"] == policy_name
         assert settings["lifecycle"]["rollover_alias"] == alias
         assert es_client.ilm.explain_lifecycle(index=name)["indices"][name]["managed"] is True

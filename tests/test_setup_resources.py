@@ -16,7 +16,6 @@ from setup import (
     INDICES_STATISTICS_MAPPINGS,
     INDICES_DATA_VIEW_ID,
     TOP_ALIASES_DASHBOARD_ID,
-    SINGLE_NODE_INDEX_SETTINGS,
     SNAPSHOT_STATISTICS_MAPPINGS,
     RUN_LOG_MAPPINGS,
     create_indices_statistics_index,
@@ -48,6 +47,7 @@ class IndicesClient:
         self.fetched_indices = []
         self.created_indices = []
         self.mapping_updates = []
+        self.put_settings = Mock()
 
     def exists(self, *, index: str) -> bool:
         """Record an index existence check and return the configured result."""
@@ -79,6 +79,8 @@ class ElasticsearchClientWithIndices:
 
     def __init__(self, exists: bool = False, existing_configuration=None):
         """Initialize the client with a recording indices API stub."""
+        self.cluster = Mock()
+        self.cluster.health.return_value = {"number_of_nodes": 1}
         self.indices = IndicesClient(
             exists=exists,
             existing_configuration=existing_configuration,
@@ -94,6 +96,7 @@ def existing_index_configuration(mappings, replicas="0"):
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize(("nodes", "replicas"), [(1, 0), (2, 1), (5, 1)])
 @pytest.mark.parametrize(("helper", "name_key", "policy_key"), (
     (create_indices_statistics_index, "indices_statistics_index_name",
      "indices_statistics_ilm_policy"),
@@ -105,10 +108,11 @@ def existing_index_configuration(mappings, replicas="0"):
      "elastic_statistics_log_ilm_policy"),
 ))
 def test_ilm_setup_creates_policy_template_and_initial_write_index(
-    helper, name_key, policy_key,
+    helper, name_key, policy_key, nodes, replicas,
 ):
     """All statistics destinations inherit ILM and mappings after rollover."""
-    client = Mock(spec=["indices", "ilm"])
+    client = Mock(spec=["indices", "ilm", "cluster"])
+    client.cluster.health.return_value = {"number_of_nodes": nodes}
     client.indices.exists_alias.return_value = False
     client.indices.exists.return_value = False
     policy = {"policy": {"phases": {
@@ -130,7 +134,7 @@ def test_ilm_setup_creates_policy_template_and_initial_write_index(
     assert created["aliases"] == {"statistics": {"is_write_index": True}}
     assert created["mappings"]["properties"]["statistics_version"] == {"type": "keyword"}
     assert created["settings"] == {
-        **SINGLE_NODE_INDEX_SETTINGS,
+        "number_of_replicas": replicas,
         "index.lifecycle.name": "statistics-policy",
         "index.lifecycle.rollover_alias": "statistics",
     }
@@ -147,6 +151,7 @@ def test_ilm_setup_creates_policy_template_and_initial_write_index(
 def test_ilm_setup_preserves_write_index_after_rollover():
     """Upgrade existing log generations once and keep the current write alias."""
     client = Mock()
+    client.cluster.health.return_value = {"number_of_nodes": 2}
     client.indices.exists_alias.return_value = True
     client.indices.get_alias.return_value = {
         "statistics-000002": {"aliases": {"statistics": {"is_write_index": False}}},
@@ -171,6 +176,10 @@ def test_ilm_setup_preserves_write_index_after_rollover():
 
     client.indices.create.assert_not_called()
     client.indices.put_alias.assert_not_called()
+    assert client.indices.put_settings.call_args_list == [
+        call(index=index, settings={"number_of_replicas": 1}) for index in existing_indices
+    ]
+    assert client.indices.put_index_template.call_args.kwargs["template"]["settings"]["number_of_replicas"] == 1
     assert [call.kwargs["index"] for call in client.indices.get.call_args_list] == [
         "statistics-000002", "statistics-000003",
         "statistics-000002", "statistics-000003",
@@ -190,6 +199,7 @@ def test_ilm_setup_preserves_write_index_after_rollover():
 def test_ilm_setup_rejects_conflicting_existing_resources(conflict):
     """Existing data is preserved when a write alias cannot be bootstrapped safely."""
     client = Mock()
+    client.cluster.health.return_value = {"number_of_nodes": 1}
     client.indices.exists_alias.return_value = conflict == "missing_write_index"
     client.indices.get_alias.return_value = {
         "statistics-000001": {"aliases": {"statistics": {}}},
@@ -240,8 +250,8 @@ def test_existing_statistics_index_gains_runtime_application_once(base_mappings)
         existing_configuration=existing_index_configuration(previous),
     )
 
-    setup_script.create_or_validate_index(client, "statistics", expected)
-    setup_script.create_or_validate_index(client, "statistics", expected)
+    setup_script.create_or_validate_index(client, "statistics", expected, replicas=0)
+    setup_script.create_or_validate_index(client, "statistics", expected, replicas=0)
 
     assert client.indices.created_indices == []
     assert client.indices.mapping_updates == [
@@ -261,7 +271,7 @@ def test_setup_updates_an_existing_runtime_application():
         existing_configuration=existing_index_configuration(previous),
     )
 
-    setup_script.create_or_validate_index(client, "statistics", expected)
+    setup_script.create_or_validate_index(client, "statistics", expected, replicas=0)
 
     assert client.indices.mapping_updates == [
         {"index": "statistics", "runtime": expected["runtime"]}
@@ -287,7 +297,7 @@ def test_create_hourly_index_uses_the_hourly_mapping_when_missing():
                 HOURLY_INDICES_STATISTICS_MAPPINGS,
                 config,
             ),
-            "settings": SINGLE_NODE_INDEX_SETTINGS,
+            "settings": {"number_of_replicas": 0},
         }
     ]
     assert HOURLY_INDICES_STATISTICS_MAPPINGS["properties"] == {
@@ -484,7 +494,7 @@ def test_create_snapshot_statistics_index_uses_the_configured_name():
         {
             "index": "custom-snapshot-statistics",
             "mappings": SNAPSHOT_STATISTICS_MAPPINGS,
-            "settings": SINGLE_NODE_INDEX_SETTINGS,
+            "settings": {"number_of_replicas": 0},
         }
     ]
     assert SNAPSHOT_STATISTICS_MAPPINGS["properties"]["cluster_uuid"] == {
@@ -561,39 +571,45 @@ def test_create_snapshot_statistics_index_accepts_existing_matching_configuratio
 
 
 @pytest.mark.unit
-def test_existing_index_with_different_settings_warns_without_overwriting_it(caplog):
-    """Verify setup warns and preserves an existing incompatible index."""
-    # setup (init)
-    client = ElasticsearchClientWithIndices(
-        exists=True,
-        existing_configuration=existing_index_configuration(
-            HOURLY_INDICES_STATISTICS_MAPPINGS,
-            replicas="1",
-        ),
-    )
+@pytest.mark.parametrize(("nodes", "old", "new"), [(1, "1", 0), (2, "0", 1), (3, "2", 1)])
+def test_setup_synchronizes_only_replicas_on_existing_indices(nodes, old, new, caplog):
+    existing = existing_index_configuration(SNAPSHOT_STATISTICS_MAPPINGS, replicas=old)
+    existing["settings"]["index"]["refresh_interval"] = "30s"
+    client = ElasticsearchClientWithIndices(exists=True, existing_configuration=existing)
+    client.cluster.health.return_value = {"number_of_nodes": nodes}
+    for _ in range(2):
+        create_snapshot_statistics_index(client, {"snapshot_statistics_index_name": "snapshots"})
 
-    # run
-    create_hourly_indices_statistics_index(
-        client,
-        {"indices_statistics_hourly_index_name": "custom-hourly"},
+    client.indices.put_settings.assert_called_once_with(
+        index="snapshots", settings={"number_of_replicas": new}
     )
-
-    # destroy
+    assert existing["settings"]["index"]["refresh_interval"] == "30s"
     assert client.indices.created_indices == []
-    assert "Index already exists and it is different from current version" in caplog.text
+    assert "different from current version" not in caplog.text
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("nodes", [0, None, -1])
+def test_setup_rejects_an_invalid_node_count_before_writing(nodes):
+    client = Mock()
+    client.cluster.health.return_value = {"number_of_nodes": nodes}
+    with pytest.raises(ConfigurationError, match="node count"):
+        setup_elasticsearch(client, {"log_hourly": False})
+    assert not client.indices.mock_calls
 
 
 @pytest.mark.unit
 def test_setup_initializes_run_log_before_other_storage(monkeypatch):
     """An early setup error can be logged through the correctly initialized alias."""
     calls = []
-    statistics_client = object()
+    statistics_client = Mock()
+    statistics_client.cluster.health.return_value = {"number_of_nodes": 2}
     monkeypatch.setattr(
         setup_script, "create_indices_statistics_log_index",
-        lambda client, config: calls.append(("run-log", client)),
+        lambda client, config, *, replicas: calls.append(("run-log", client)),
     )
 
-    def fail_primary_setup(client, config):
+    def fail_primary_setup(client, config, *, replicas):
         calls.append(("primary", client))
         raise ConfigurationError("primary index configuration is invalid")
 
@@ -609,43 +625,32 @@ def test_setup_initializes_run_log_before_other_storage(monkeypatch):
 
 @pytest.mark.unit
 @pytest.mark.parametrize("log_hourly", [False, True])
-def test_setup_elasticsearch_creates_hourly_index_only_when_enabled(
-    monkeypatch,
-    log_hourly,
-):
-    """Verify the hourly setup helper runs only when hourly logging is enabled."""
-    # setup (init)
-    called_helpers = []
-    source_client = object()
-    statistics_client = object()
-    monkeypatch.setattr(
-        "setup.create_indices_statistics_index",
-        lambda client, _: called_helpers.append(("statistics", client)),
-    )
-    monkeypatch.setattr(
-        "setup.create_hourly_indices_statistics_index",
-        lambda client, _: called_helpers.append(("hourly", client)),
-    )
-    monkeypatch.setattr(
-        "setup.create_snapshot_statistics_index",
-        lambda client, _: called_helpers.append(("snapshot-statistics", client)),
-    )
-    # run
-    setup_elasticsearch(
-        source_client,
-        {
-            "log_hourly": log_hourly,
-            STATISTICS_CLIENT_CONFIG_KEY: statistics_client,
-        },
-    )
+@pytest.mark.parametrize(("nodes", "replicas"), [(1, 0), (2, 1), (7, 1)])
+def test_setup_reads_storage_cluster_once_for_all_indices(log_hourly, nodes, replicas):
+    source = Mock()
+    storage = Mock()
+    storage.cluster.health.return_value = {"number_of_nodes": nodes}
+    storage.indices.exists.return_value = False
+    storage.indices.exists_alias.return_value = False
+    setup_elasticsearch(source, {
+        STATISTICS_CLIENT_CONFIG_KEY: storage,
+        "log_hourly": log_hourly,
+        "indices_statistics_index_name": "primary",
+        "indices_statistics_hourly_index_name": "hourly",
+        "snapshot_statistics_index_name": "snapshots",
+        "indices_statistics_log": "runs",
+        "elastic_statistics_log_ilm_policy": {"policy": {"phases": {"hot": {"actions": {}}}}},
+    })
 
-    # destroy
-    expected_helpers = ["statistics", "snapshot-statistics"]
+    source.cluster.health.assert_not_called()
+    storage.cluster.health.assert_called_once()
+    expected = ["runs-000001", "primary"]
     if log_hourly:
-        expected_helpers.insert(1, "hourly")
-    assert called_helpers == [
-        (helper_name, statistics_client) for helper_name in expected_helpers
-    ]
+        expected.append("hourly")
+    expected.append("snapshots")
+    created = storage.indices.create.call_args_list
+    assert [c.kwargs["index"] for c in created] == expected
+    assert all(c.kwargs["settings"]["number_of_replicas"] == replicas for c in created)
 
 
 @pytest.mark.unit

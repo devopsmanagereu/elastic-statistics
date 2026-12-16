@@ -25,8 +25,8 @@ The local e2e environment uses MinIO AIStor. Place a valid license in
 `uv run python tests/run_all_tests.py`. The license is mounted read-only and
 ignored by Git. The AIStor image also supplies `mc` for bucket initialization.
 The e2e `.env` enables ILM for the primary, hourly, snapshot, and run-log
-destinations. Setup creates their `-000001` write indices with zero replicas;
-the e2e suite also verifies these settings after rollover.
+destinations. The single-node test cluster uses zero replicas. The e2e suite
+checks the replica count on both initial and rolled-over indices.
 Each executed E2E test writes its own document to `ELASTIC_STATISTICS_LOG`,
 including when run individually. The `module` is `e2e:<pytest-node-id>`, including
 parameter values. Documents contain `started`, `ended`, `version`, and `result`:
@@ -112,6 +112,12 @@ and deletion rules.
 Elasticsearch mappings are versioned JSON assets in `assets/index`. Setup reads
 these assets when creating or validating the primary, hourly, snapshot, and
 optional run-log indices.
+
+Each time `setup` or `setup_elasticsearch` runs, it reads `number_of_nodes`
+from the statistics storage cluster's health API. It sets `number_of_replicas`
+to `0` for one node and `1` for two or more nodes. This applies to new and
+existing managed indices, including all generations of configured rollover
+aliases and their index templates. Run setup again after a topology change.
 
 To enable ILM rollover, configure any of these variables with a JSON request body
 containing `policy.phases`:

@@ -20,7 +20,6 @@ from common import run_statistics_script
 
 LOGGER = logging.getLogger(__name__)
 
-SINGLE_NODE_INDEX_SETTINGS = {"number_of_replicas": 0}
 ASSETS_DIRECTORY = Path(__file__).resolve().parent.parent / "assets"
 ASSET_DIRECTORIES = ("dashboard", "search", "visualization")
 INDEX_ASSET_DIRECTORY = "index"
@@ -96,17 +95,22 @@ def configuration_differences(
     return differences
 
 
-def expected_index_configuration(mappings: Mapping[str, Any]) -> dict[str, Any]:
+def get_replica_count(es_client) -> int:
+    """Choose one replica only when the storage cluster has multiple nodes."""
+    nodes = es_client.cluster.health(filter_path="number_of_nodes").get("number_of_nodes")
+    if type(nodes) is not int or nodes < 1:
+        raise ConfigurationError(f"Invalid storage cluster node count: {nodes!r}.")
+    replicas = 0 if nodes == 1 else 1
+    LOGGER.info("Statistics cluster has %d nodes, setting number_of_replicas=%d", nodes, replicas)
+    return replicas
+
+
+def expected_index_configuration(mappings: Mapping[str, Any], replicas: int) -> dict[str, Any]:
     """Return the subset of index configuration controlled by this project."""
     LOGGER.debug("Running expected_index_configuration")
     return {
         "mappings": dict(mappings),
-        "settings": {
-            "index": {
-                setting_name: str(setting_value)
-                for setting_name, setting_value in SINGLE_NODE_INDEX_SETTINGS.items()
-            }
-        },
+        "settings": {"index": {"number_of_replicas": str(replicas)}},
     }
 
 
@@ -159,9 +163,9 @@ def add_missing_mapping_properties(
 
 def validate_existing_index(
     es_client, index_name: str, mappings: Mapping[str, Any],
-    *, lifecycle: Mapping[str, str] | None = None,
+    *, replicas: int, lifecycle: Mapping[str, str] | None = None,
 ) -> bool:
-    """Validate an existing index without replacing conflicting configuration."""
+    """Synchronize replicas and managed mappings, then check the other settings."""
     LOGGER.debug("Running validate_existing_index")
     response = es_client.indices.get(index=index_name)
     try:
@@ -178,7 +182,13 @@ def validate_existing_index(
         mappings,
         existing_configuration,
     )
-    expected = expected_index_configuration(mappings)
+    settings = existing_configuration["settings"]["index"]
+    if str(settings.get("number_of_replicas")) != str(replicas):
+        es_client.indices.put_settings(index=index_name, settings={"number_of_replicas": replicas})
+        settings["number_of_replicas"] = str(replicas)
+        LOGGER.info("Updated number_of_replicas to %d on %s", replicas, index_name)
+
+    expected = expected_index_configuration(mappings, replicas)
     if lifecycle is not None:
         expected["settings"]["index"]["lifecycle"] = dict(lifecycle)
     differences = configuration_differences(expected, existing_configuration)
@@ -192,18 +202,20 @@ def validate_existing_index(
     return True
 
 
-def create_or_validate_index(es_client, index_name: str, mappings: Mapping[str, Any]) -> None:
+def create_or_validate_index(
+    es_client, index_name: str, mappings: Mapping[str, Any], *, replicas: int
+) -> None:
     """Create a statistics index or verify it already has the expected settings."""
     LOGGER.debug("Running create_or_validate_index")
     if es_client.indices.exists(index=index_name):
-        if validate_existing_index(es_client, index_name, mappings):
+        if validate_existing_index(es_client, index_name, mappings, replicas=replicas):
             LOGGER.info("Index %s already exists with the expected configuration", index_name)
         return
 
     es_client.indices.create(
         index=index_name,
         mappings=dict(mappings),
-        settings=SINGLE_NODE_INDEX_SETTINGS,
+        settings={"number_of_replicas": replicas},
     )
     LOGGER.info("Created index %s", index_name)
 
@@ -213,11 +225,15 @@ def create_or_validate_statistics_index(
     index_name: str,
     mappings: Mapping[str, Any],
     ilm_policy: Mapping[str, Any] | None,
+    *,
+    replicas: int | None = None,
 ) -> None:
     """Set up a rolling write alias when an ILM policy is configured."""
     LOGGER.debug("Running create_or_validate_statistics_index")
+    if replicas is None:
+        replicas = get_replica_count(es_client)
     if ilm_policy is None:
-        create_or_validate_index(es_client, index_name, mappings)
+        create_or_validate_index(es_client, index_name, mappings, replicas=replicas)
         return
 
     alias_exists = es_client.indices.exists_alias(name=index_name)
@@ -243,7 +259,7 @@ def create_or_validate_statistics_index(
     policy_name = f"{index_name}-policy"
     lifecycle = {"name": policy_name, "rollover_alias": index_name}
     settings = {
-        **SINGLE_NODE_INDEX_SETTINGS,
+        "number_of_replicas": replicas,
         "index.lifecycle.name": policy_name,
         "index.lifecycle.rollover_alias": index_name,
     }
@@ -257,7 +273,7 @@ def create_or_validate_statistics_index(
     if alias_exists:
         for concrete_index in existing_alias:
             validate_existing_index(
-                es_client, concrete_index, mappings, lifecycle=lifecycle
+                es_client, concrete_index, mappings, replicas=replicas, lifecycle=lifecycle
             )
         LOGGER.info("Write alias %s already exists", index_name)
         return
@@ -277,7 +293,7 @@ def create_or_validate_statistics_index(
     LOGGER.info("Created index %s with write alias %s", initial_index, index_name)
 
 
-def create_indices_statistics_index(es_client, config) -> None:
+def create_indices_statistics_index(es_client, config, *, replicas: int | None = None) -> None:
     """Create or validate the primary statistics index."""
     LOGGER.debug("Running create_indices_statistics_index")
     create_or_validate_statistics_index(
@@ -285,6 +301,7 @@ def create_indices_statistics_index(es_client, config) -> None:
         config["indices_statistics_index_name"],
         mappings_with_index_metadata(INDICES_STATISTICS_MAPPINGS, config),
         config.get("indices_statistics_ilm_policy"),
+        replicas=replicas,
     )
 
 
@@ -346,7 +363,7 @@ def mappings_with_index_metadata(
     return configured_mappings
 
 
-def create_hourly_indices_statistics_index(es_client, config) -> None:
+def create_hourly_indices_statistics_index(es_client, config, *, replicas: int | None = None) -> None:
     """Create or validate the separate hourly-statistics index."""
     LOGGER.debug("Running create_hourly_indices_statistics_index")
     create_or_validate_statistics_index(
@@ -354,10 +371,11 @@ def create_hourly_indices_statistics_index(es_client, config) -> None:
         config["indices_statistics_hourly_index_name"],
         mappings_with_index_metadata(HOURLY_INDICES_STATISTICS_MAPPINGS, config),
         config.get("indices_statistics_hourly_ilm_policy"),
+        replicas=replicas,
     )
 
 
-def create_snapshot_statistics_index(es_client, config) -> None:
+def create_snapshot_statistics_index(es_client, config, *, replicas: int | None = None) -> None:
     """Create or validate the snapshot-statistics index."""
     LOGGER.debug("Running create_snapshot_statistics_index")
     create_or_validate_statistics_index(
@@ -365,10 +383,11 @@ def create_snapshot_statistics_index(es_client, config) -> None:
         config["snapshot_statistics_index_name"],
         SNAPSHOT_STATISTICS_MAPPINGS,
         config.get("snapshot_statistics_ilm_policy"),
+        replicas=replicas,
     )
 
 
-def create_indices_statistics_log_index(es_client, config) -> None:
+def create_indices_statistics_log_index(es_client, config, *, replicas: int | None = None) -> None:
     """Bootstrap run-log storage with the configured ILM policy and write alias."""
     LOGGER.debug("Running create_indices_statistics_log_index")
     log_index_name = config.get("indices_statistics_log")
@@ -381,7 +400,7 @@ def create_indices_statistics_log_index(es_client, config) -> None:
             )
         create_or_validate_statistics_index(
             es_client, str(log_index_name), RUN_LOG_MAPPINGS,
-            ilm_policy,
+            ilm_policy, replicas=replicas,
         )
 
 
@@ -389,12 +408,13 @@ def setup_elasticsearch(es_client, config) -> None:
     """Create the configured Elasticsearch indices for statistics collection."""
     LOGGER.debug("Running setup_elasticsearch")
     statistics_es_client = get_statistics_elasticsearch_client(es_client, config)
+    replicas = get_replica_count(statistics_es_client)
     if config.get("indices_statistics_log"):
-        create_indices_statistics_log_index(statistics_es_client, config)
-    create_indices_statistics_index(statistics_es_client, config)
+        create_indices_statistics_log_index(statistics_es_client, config, replicas=replicas)
+    create_indices_statistics_index(statistics_es_client, config, replicas=replicas)
     if config["log_hourly"]:
-        create_hourly_indices_statistics_index(statistics_es_client, config)
-    create_snapshot_statistics_index(statistics_es_client, config)
+        create_hourly_indices_statistics_index(statistics_es_client, config, replicas=replicas)
+    create_snapshot_statistics_index(statistics_es_client, config, replicas=replicas)
 
 
 def expected_data_view(data_view_id: str, index_name: str) -> dict[str, Any]:
