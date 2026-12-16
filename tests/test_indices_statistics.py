@@ -161,6 +161,7 @@ def test_get_indices_respects_include_and_ignored_patterns():
         def indices(self, *, index, **_kwargs):
             """Record the requested include pattern and return index rows."""
             self.requested_indices = index
+            assert _kwargs["bytes"] == "b"
             return [
                 {
                     "index": "logs-app-000001",
@@ -882,8 +883,8 @@ def test_log_to_hourly_index_writes_mapping_compatible_documents_with_timestamp_
         index="logs-000001",
         timestamp=datetime(2026, 1, 1, 0, 0),
         cluster_uuid="cluster-uuid",
-        pri_store_size_in_mb=240,
-        timestamp_range_hours=6,
+        pri_store_size_in_bytes=240,
+        time_range=6 * 3600,
         data_stream={
             "type": "logs",
             "dataset": "web",
@@ -930,7 +931,7 @@ def test_log_to_hourly_index_writes_mapping_compatible_documents_with_timestamp_
                 "namespace": "default",
             },
             "docs_count": 5,
-            "avg_log_size_in_mb": 40.0,
+            "avg_log_size_in_bytes": 40.0,
         },
         {
             "index": {
@@ -949,7 +950,7 @@ def test_log_to_hourly_index_writes_mapping_compatible_documents_with_timestamp_
                 "namespace": "default",
             },
             "docs_count": 7,
-            "avg_log_size_in_mb": 40.0,
+            "avg_log_size_in_bytes": 40.0,
         },
     ]
 
@@ -962,8 +963,8 @@ def test_log_to_hourly_index_copies_regular_index_metadata():
         index="logs-checkout-production-000001",
         timestamp=datetime(2026, 1, 1, 0, 0),
         cluster_uuid="cluster-uuid",
-        pri_store_size_in_mb=240,
-        timestamp_range_hours=6,
+        pri_store_size_in_bytes=240,
+        time_range=6 * 3600,
         index_metadata={
             "prefix": "logs",
             "application": "checkout-production",
@@ -992,7 +993,7 @@ def test_log_to_hourly_index_copies_regular_index_metadata():
         "index": "logs-checkout-production-000001",
         "statistics_version": get_application_version(),
         "docs_count": 5,
-        "avg_log_size_in_mb": 40.0,
+        "avg_log_size_in_bytes": 40.0,
         "prefix": "logs",
         "application": "checkout-production",
         "ilm_seq_num": "000001",
@@ -1009,8 +1010,8 @@ def test_log_to_hourly_index_discards_buckets_older_than_latest_stored_hour():
         index="logs-000001",
         timestamp=datetime(2026, 1, 1, 0, 0),
         cluster_uuid="cluster-uuid",
-        pri_store_size_in_mb=240,
-        timestamp_range_hours=6,
+        pri_store_size_in_bytes=240,
+        time_range=6 * 3600,
     )
     hourly_result = {
         "aggregations": {
@@ -1166,10 +1167,13 @@ def test_get_index_stats_checks_for_timestamp_values(caplog, mapping, timestamp_
         expected_calls.append(call(
             index=index, size=0, aggs={"timestamp_stats": {"stats": {"field": "@timestamp"}}}
         ))
-        assert storage.bulk_body[1]["timestamp_min"] == 1767225600000
+        assert storage.bulk_body[1]["timestamp_min_as_string"] == "2026-01-01T00:00:00Z"
+        assert storage.bulk_body[1]["timestamp_max_as_string"] == "2026-01-01T00:00:00Z"
     else:
-        assert "timestamp_min" not in storage.bulk_body[1]
         assert f"Index {index} has no documents with @timestamp." in caplog.messages
+    document = storage.bulk_body[1]
+    assert not {"timestamp_min", "timestamp_max", "timestamp_range_hours", "timestamp_range_days"} & document.keys()
+    assert document["time_range"] == document["bytes_per_hour"] == document["docs_per_hour"] == 0
     assert source.search.call_args_list == expected_calls
 
 
@@ -1253,3 +1257,33 @@ def test_runner_defers_writes_until_all_indices_and_hourly_buckets_are_processed
         {"index": {"_index": "indices-statistics", "_id": "cluster-uuid#logs-000002"}},
         {"index": {"_index": "hourly", "_id": "logs-000002"}},
     ]
+
+
+@pytest.mark.unit
+def test_get_index_stats_uses_exact_bytes_and_rounds_only_the_document_rate():
+    index = "logs-app-000001"
+    source = Mock()
+    source.indices.get_mapping.return_value = {index: {"mappings": {}}}
+    source.ilm.explain_lifecycle.return_value = {"indices": {index: {"managed": False}}}
+    source.search.side_effect = [
+        {"hits": {"hits": [{"_id": "1"}]}},
+        {"aggregations": {"timestamp_stats": {
+            "min": 1767225600000, "max": 1767236400000,
+            "min_as_string": "2026-01-01T00:00:00Z", "max_as_string": "2026-01-01T03:00:00Z",
+        }}},
+    ]
+    storage = ElasticsearchClientWithBulkRequest()
+    get_index_stats(
+        source, storage, IndexStatistics.from_source(statistics_hit(index, "no_lifecycle")["_source"]),
+        index_aliases_object=[],
+        index_settings={index: {"settings": {"index": {"creation_date": "1767225600000"}}}},
+        index_stats_from_cat=("1001", "2002", "5"), is_new=True,
+        config={"indices_statistics_index_name": "statistics", "log_hourly": False},
+    )
+    document = storage.bulk_body[1]
+    assert document["time_range"] == 10800
+    assert document["docs_per_hour"] == 1.7
+    assert document["pri_store_size_in_bytes"] == 1001
+    assert document["store_size_in_bytes"] == 2002
+    assert document["bytes_per_hour"] == 1001 / 3
+    assert document["log_size_avg_in_bytes"] == 1001 / 5

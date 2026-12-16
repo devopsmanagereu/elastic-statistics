@@ -29,22 +29,34 @@ class RecordingElasticsearchClient(BulkRecordingClient):
 
 
 @pytest.mark.unit
-def test_epoch_millisecond_dates_remain_integers_after_loading_statistics():
-    """Scripted updates must not receive epoch dates as floating-point numbers."""
-    statistics = IndexStatistics.from_source({
+def test_legacy_statistics_rewrite_keeps_bytes_and_discards_obsolete_fields():
+    """Read old values without restoring retired fields through custom metadata."""
+    source = {
         "@timestamp": "2026-01-01T00:00:00Z",
         "cluster_uuid": "cluster-uuid",
         "index": "logs-000001",
         "timestamp_min": 1767225600000.0,
         "timestamp_max": 1767229200000.0,
-    })
-
+        "timestamp_range_days": 1 / 24,
+        "timestamp_range_hours": 1,
+        "store_size_in_mb": 8192,
+        "pri_store_size_in_mb": 1,
+        "pri_store_size_in_bytes": 1234567,
+        "log_size_avg_in_kb": 1.5,
+        "mb_per_hour": 0.5,
+        "docs_per_hour": 12.379,
+        "custom": "keep",
+    }
+    statistics = IndexStatistics.from_source(source)
+    assert statistics.index_metadata == {"custom": "keep"}
     document = statistics.to_document()
-
-    assert type(document["timestamp_min"]) is int
-    assert type(document["timestamp_max"]) is int
-    assert document["timestamp_min"] == 1767225600000
-    assert document["timestamp_max"] == 1767229200000
+    assert document["time_range"] == 3600
+    assert document["store_size_in_bytes"] == 8192 * 1024**2
+    assert document["pri_store_size_in_bytes"] == 1234567
+    assert document["log_size_avg_in_bytes"] == 1536
+    assert document["bytes_per_hour"] == 524288
+    assert document["docs_per_hour"] == 12.4
+    assert IndexStatistics.from_source(document).to_document() == document
 
 
 @pytest.mark.unit
@@ -162,17 +174,17 @@ def test_index_statistics_rejects_a_missing_or_empty_source_timestamp():
 
 
 @pytest.mark.unit
-def test_index_statistics_calculates_average_log_size_per_hour_in_mb():
+def test_index_statistics_calculates_average_log_size_per_hour_in_bytes():
     """Verify the hourly-size metric uses primary storage and the time range."""
     statistics = IndexStatistics(
         index="logs-000001",
         timestamp=datetime(2026, 1, 1, tzinfo=timezone.utc),
         cluster_uuid="cluster-uuid",
-        pri_store_size_in_mb=240,
-        timestamp_range_hours=6,
+        pri_store_size_in_bytes=240,
+        time_range=6 * 3600,
     )
 
-    assert statistics.avg_log_size_in_mb == 40.0
+    assert statistics.avg_log_size_in_bytes == 40.0
 
 
 @pytest.mark.unit

@@ -13,7 +13,7 @@
       }
     },
     "docs_count": {"type": "long"},
-    "avg_log_size_in_mb": {"type": "double"}
+    "avg_log_size_in_bytes": {"type": "double"}
   },
   "runtime": {
     "application": {

@@ -6,11 +6,14 @@ from typing import Any
 
 from elasticsearch9 import NotFoundError
 
+from IndexStatistics import LEGACY_HOURLY_SIZE_FIELDS, LEGACY_SIZE_FIELDS, REMOVED_TIMESTAMP_FIELDS
+
 
 LOGGER = logging.getLogger(__name__)
 
 UpgradeScript = Callable[[Any, Mapping[str, Any]], None]
 STATISTICS_VERSION_MIGRATION = "statistics_version_migrated"
+BYTE_SIZE_MIGRATION = "statistics_bytes_migrated"
 
 
 def upgrade(version: str, *, before_version_lookup: bool = False):
@@ -66,11 +69,10 @@ def upgrade_0_6_0(statistics_es_client, config: Mapping[str, Any]) -> None:
     create_indices_statistics_log_index(statistics_es_client, config)
 
 
-def update_statistics_version_templates(
-    indices, index_names: tuple[str, ...], version_mapping: Mapping[str, Any]
+def update_rollover_templates(
+    indices, index_names: tuple[str, ...], additions: Mapping[str, Any], removed: tuple[str, ...]
 ) -> None:
-    """Apply the new field to any existing managed rollover templates."""
-    LOGGER.debug("Running update_statistics_version_templates")
+    """Update managed fields without replacing unrelated template settings."""
     for index_name in index_names:
         template_name = f"{index_name}-template"
         try:
@@ -81,13 +83,12 @@ def update_statistics_version_templates(
             template = definition["index_template"]
             template_mappings = template.setdefault("template", {}).setdefault("mappings", {})
             properties = template_mappings.setdefault("properties", {})
-            if (
-                properties.get("statistics_version") == version_mapping
-                and "version" not in properties
-            ):
+            updated = {**properties, **additions}
+            for field in removed:
+                updated.pop(field, None)
+            if updated == properties:
                 continue
-            properties["statistics_version"] = version_mapping
-            properties.pop("version", None)
+            template_mappings["properties"] = updated
             # Elasticsearch returns these timestamps on GET but rejects them on PUT.
             for field in (
                 "created_date", "created_date_millis", "modified_date", "modified_date_millis"
@@ -129,7 +130,7 @@ def upgrade_0_17_0(statistics_es_client, config: Mapping[str, Any]) -> None:
         return
 
     version_mapping = RUN_LOG_MAPPINGS["properties"]["statistics_version"]
-    update_statistics_version_templates(indices, index_names, version_mapping)
+    update_rollover_templates(indices, index_names, {"statistics_version": version_mapping}, ("version",))
     # Resolve aliases again after changing the templates in case a write index rolled over.
     pending = get_pending_statistics_version_indices(indices, index_names)
     for index_name, (mapping, may_have_legacy_version) in pending.items():
@@ -170,13 +171,121 @@ def upgrade_0_17_0(statistics_es_client, config: Mapping[str, Any]) -> None:
         )
 
 
+BYTE_SIZE_SCRIPT = """
+    boolean changed = false;
+    for (def entry : params.conversions.entrySet()) {
+        def old = entry.getKey();
+        if (!ctx._source.containsKey(old)) continue;
+        def value = ctx._source.remove(old);
+        def target = entry.getValue()[0];
+        if (value != null && ctx._source[target] == null) {
+            long factor = entry.getValue()[1];
+            ctx._source[target] = value * factor;
+        }
+        changed = true;
+    }
+    if (params.primary) {
+        if (ctx._source.time_range == null && ctx._source.timestamp_min != null
+                && ctx._source.timestamp_max != null) {
+            ctx._source.time_range = (ctx._source.timestamp_max - ctx._source.timestamp_min) / 1000.0;
+        }
+        for (def field : params.removed) {
+            if (ctx._source.containsKey(field)) {
+                ctx._source.remove(field);
+                changed = true;
+            }
+        }
+        if (ctx._source.docs_per_hour != null) {
+            double rate = ctx._source.docs_per_hour;
+            double rounded = Math.rint(rate * 10.0) / 10.0;
+            if (rounded != rate) {
+                ctx._source.docs_per_hour = rounded;
+                changed = true;
+            }
+        }
+    }
+    if (!changed) ctx.op = 'noop';
+"""
+
+
+def pending_size_mappings(indices, name, fields, obsolete):
+    """Select concrete generations that still need mappings or a document rewrite."""
+    response = indices.get_mapping(
+        index=name, allow_no_indices=True, ignore_unavailable=True, expand_wildcards="none",
+    )
+    pending = {}
+    for index, item in response.items():
+        mapping = item["mappings"]
+        properties = mapping.get("properties", {})
+        meta = mapping.get("_meta", {})
+        missing = {key: value for key, value in fields.items() if key not in properties}
+        legacy = mapping.get("dynamic") != "strict" or not properties.keys().isdisjoint(obsolete)
+        if missing or (legacy and not meta.get(BYTE_SIZE_MIGRATION)):
+            pending[index] = (missing, meta)
+    return pending
+
+
+def migrate_size_fields(client, name, mappings, conversions, *, primary=False):
+    """Update a rollover template first, then rewrite each affected generation once."""
+    fields = {target: mappings["properties"][target] for target, _ in conversions.values()}
+    removed = REMOVED_TIMESTAMP_FIELDS if primary else ()
+    if primary:
+        fields["time_range"] = mappings["properties"]["time_range"]
+    obsolete = (*conversions, *removed)
+    indices = client.indices
+    if not pending_size_mappings(indices, name, fields, obsolete):
+        return
+
+    update_rollover_templates(indices, (name,), fields, obsolete)
+    # Resolve aliases again in case of a rollover during the template update.
+    pending = pending_size_mappings(indices, name, fields, obsolete)
+    for index, (missing, meta) in pending.items():
+        if missing:
+            indices.put_mapping(index=index, properties=missing)
+        if meta.get(BYTE_SIZE_MIGRATION):
+            continue
+        indices.refresh(index=index)
+        result = client.options(request_timeout=None, max_retries=0).update_by_query(
+            index=index, conflicts="abort", refresh=True,
+            script={
+                "lang": "painless",
+                "source": BYTE_SIZE_SCRIPT,
+                "params": {"primary": primary, "conversions": conversions, "removed": removed},
+            },
+        )
+        if result["timed_out"] or result["failures"] or result["version_conflicts"]:
+            raise RuntimeError(f"Upgrade 0.18.0 did not complete for {index}: {result}")
+        indices.put_mapping(index=index, meta={**meta, BYTE_SIZE_MIGRATION: True})
+        LOGGER.info("Migrated size metrics in %s documents in %s", result["updated"], index)
+
+
+@upgrade("0.18.0", before_version_lookup=True)
+def upgrade_0_18_0(statistics_es_client, config: Mapping[str, Any]) -> None:
+    """Migrate both destinations, including historical data when LOG_HOURLY is off."""
+    from setup import HOURLY_INDICES_STATISTICS_MAPPINGS, INDICES_STATISTICS_MAPPINGS
+
+    migrate_size_fields(
+        statistics_es_client, config.get("indices_statistics_index_name", "indices_statistics"),
+        INDICES_STATISTICS_MAPPINGS, LEGACY_SIZE_FIELDS, primary=True,
+    )
+    migrate_size_fields(
+        statistics_es_client,
+        config.get("indices_statistics_hourly_index_name", "indices_statistics_hourly"),
+        HOURLY_INDICES_STATISTICS_MAPPINGS, LEGACY_HOURLY_SIZE_FIELDS,
+    )
+
+
 def run_upgrades_module(es_client, config: Mapping[str, Any]) -> None:
     """Run all pending upgrades as an explicitly selected application module."""
     LOGGER.debug("Running run_upgrades_module")
     from common import get_statistics_elasticsearch_client
+    from common import get_statistics_kibana_settings
     from common import run_pending_upgrades
+    from setup import upgrade_kibana_assets
 
     run_pending_upgrades(get_statistics_elasticsearch_client(es_client, config), config)
+    if get_statistics_kibana_settings(config) is not None:
+        upgrade_kibana_assets(config)
 
 
 def main() -> None:
@@ -186,7 +295,7 @@ def main() -> None:
     from arg_parser import ArgParser
     from common import run_statistics_script
 
-    config = ArgParser(ArgParser.SETUP_ELASTICSEARCH).get_config()
+    config = ArgParser(ArgParser.UPGRADES).get_config()
     run_statistics_script(
         run_upgrades_module,
         config,

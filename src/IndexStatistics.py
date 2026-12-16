@@ -11,8 +11,22 @@ from BaseStatistics import normalize_datetime_to_utc
 
 LOGGER = logging.getLogger(__name__)
 
+# CAT returned whole binary megabytes before 0.18.0.
+LEGACY_SIZE_FIELDS = {
+    "pri_store_size_in_mb": ("pri_store_size_in_bytes", 1024**2),
+    "store_size_in_mb": ("store_size_in_bytes", 1024**2),
+    "log_size_avg_in_kb": ("log_size_avg_in_bytes", 1024),
+    "mb_per_hour": ("bytes_per_hour", 1024**2),
+}
+LEGACY_HOURLY_SIZE_FIELDS = {"avg_log_size_in_mb": ("avg_log_size_in_bytes", 1024**2)}
+REMOVED_TIMESTAMP_FIELDS = (
+    "timestamp_min", "timestamp_max", "timestamp_range_hours", "timestamp_range_days",
+)
+
 INDEX_STATISTICS_DOCUMENT_FIELDS = frozenset(
     {
+        *LEGACY_SIZE_FIELDS,
+        *REMOVED_TIMESTAMP_FIELDS,
         "@timestamp",
         "cluster_uuid",
         "statistics_version",
@@ -30,21 +44,17 @@ INDEX_STATISTICS_DOCUMENT_FIELDS = frozenset(
         "creation_date_as_string",
         "rollover_date",
         "rollover_date_as_string",
-        "timestamp_min",
         "timestamp_min_as_string",
-        "timestamp_max",
         "timestamp_max_as_string",
         "docs_count",
-        "store_size_in_mb",
-        "pri_store_size_in_mb",
+        "store_size_in_bytes",
+        "pri_store_size_in_bytes",
         "fields_count",
         "is_write_index",
         "time_range",
-        "timestamp_range_hours",
-        "timestamp_range_days",
         "docs_per_hour",
-        "mb_per_hour",
-        "log_size_avg_in_kb",
+        "bytes_per_hour",
+        "log_size_avg_in_bytes",
         "rename_pattern",
         "rename_replacement",
         # Data-stream metadata used to be written as top-level fields. It now
@@ -131,23 +141,19 @@ class IndexStatistics(BaseStatistics):
     rollover_date_as_string: datetime | None = None
 
     # Index data
-    timestamp_min: float | None = None
     timestamp_min_as_string: datetime | None = None
-    timestamp_max: float | None = None
     timestamp_max_as_string: datetime | None = None
     docs_count: int = 0
-    store_size_in_mb: int = 0
-    pri_store_size_in_mb: int = 0
+    store_size_in_bytes: int = 0
+    pri_store_size_in_bytes: int = 0
     fields_count: int = 0
     is_write_index: bool = False
 
     # Calculated statistics
     time_range: float = 0
-    timestamp_range_hours: float = 0
-    timestamp_range_days: float = 0
     docs_per_hour: float = 0
-    mb_per_hour: float = 0
-    log_size_avg_in_kb: float = 0
+    bytes_per_hour: float = 0
+    log_size_avg_in_bytes: float = 0
 
     # Restore information
     rename_pattern: str | None = None
@@ -155,12 +161,11 @@ class IndexStatistics(BaseStatistics):
     latest_snapshot: str | None = None
 
     @property
-    def avg_log_size_in_mb(self) -> float:
-        """Return the primary index size averaged across its timestamp range."""
-        LOGGER.debug("Running IndexStatistics.avg_log_size_in_mb")
-        if self.timestamp_range_hours <= 0:
+    def avg_log_size_in_bytes(self) -> float:
+        """Return primary bytes per hour over the measured time range."""
+        if self.time_range <= 0:
             return 0.0
-        return self.pri_store_size_in_mb / self.timestamp_range_hours
+        return self.pri_store_size_in_bytes / (self.time_range / 3600)
 
     @property
     def document_id(self) -> str:
@@ -172,6 +177,19 @@ class IndexStatistics(BaseStatistics):
     def from_source(cls, source: Mapping[str, Any]) -> "IndexStatistics":
         """Create an instance from an Elasticsearch ``_source`` document."""
         LOGGER.debug("Running IndexStatistics.from_source")
+        # Older hits can still be read during a rolling migration.
+        if not LEGACY_SIZE_FIELDS.keys().isdisjoint(source):
+            source = dict(source)
+            for old, (new, factor) in LEGACY_SIZE_FIELDS.items():
+                if source.get(new) is None and source.get(old) is not None:
+                    source[new] = float(source[old]) * factor
+        time_range = source.get("time_range")
+        if (
+            time_range is None
+            and source.get("timestamp_min") is not None
+            and source.get("timestamp_max") is not None
+        ):
+            time_range = (float(source["timestamp_max"]) - float(source["timestamp_min"])) / 1000
         aliases = source.get("alias", source.get("aliases", [])) or []
         timestamp = _parse_datetime(source["@timestamp"])
         if timestamp is None:
@@ -197,21 +215,17 @@ class IndexStatistics(BaseStatistics):
             rollover_date_as_string=_parse_datetime(source.get("rollover_date_as_string")),
             last_update=_parse_datetime(source.get("last_update")),
             last_seen=_parse_datetime(source.get("last_seen")),
-            timestamp_min=_as_float(source.get("timestamp_min")),
             timestamp_min_as_string=_parse_datetime(source.get("timestamp_min_as_string")),
-            timestamp_max=_as_float(source.get("timestamp_max")),
             timestamp_max_as_string=_parse_datetime(source.get("timestamp_max_as_string")),
             docs_count=_as_int(source.get("docs_count"), 0),
-            store_size_in_mb=_as_int(source.get("store_size_in_mb"), 0),
-            pri_store_size_in_mb=_as_int(source.get("pri_store_size_in_mb"), 0),
+            store_size_in_bytes=_as_int(source.get("store_size_in_bytes"), 0),
+            pri_store_size_in_bytes=_as_int(source.get("pri_store_size_in_bytes"), 0),
             fields_count=_as_int(source.get("fields_count"), 0),
             is_write_index=bool(source.get("is_write_index", False)),
-            time_range=_as_float(source.get("time_range"), 0),
-            timestamp_range_hours=_as_float(source.get("timestamp_range_hours"), 0),
-            timestamp_range_days=_as_float(source.get("timestamp_range_days"), 0),
+            time_range=_as_float(time_range, 0),
             docs_per_hour=_as_float(source.get("docs_per_hour"), 0),
-            mb_per_hour=_as_float(source.get("mb_per_hour"), 0),
-            log_size_avg_in_kb=_as_float(source.get("log_size_avg_in_kb"), 0),
+            bytes_per_hour=_as_float(source.get("bytes_per_hour"), 0),
+            log_size_avg_in_bytes=_as_float(source.get("log_size_avg_in_bytes"), 0),
             rename_pattern=source.get("rename_pattern"),
             rename_replacement=source.get("rename_replacement"),
             latest_snapshot=source.get("latest_snapshot"),
@@ -221,11 +235,7 @@ class IndexStatistics(BaseStatistics):
         """Convert this instance to a document ready for Elasticsearch indexing."""
         LOGGER.debug("Running IndexStatistics.to_document")
         document = super().to_document()
-        # Scripted updates retain JSON numeric types. Epoch-millisecond dates
-        # must be longs rather than doubles, whose exponent notation is rejected.
-        for field_name in ("timestamp_min", "timestamp_max"):
-            if field_name in document:
-                document[field_name] = int(document[field_name])
+        document["docs_per_hour"] = round(self.docs_per_hour, 1)
         document.update(document.pop("index_metadata", {}))
         document["alias"] = document.pop("aliases", [])
         document["alias_found"] = bool(document["alias"])

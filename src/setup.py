@@ -9,6 +9,7 @@ import sys
 from typing import Any
 
 from arg_parser import ArgParser
+from IndexStatistics import LEGACY_HOURLY_SIZE_FIELDS, LEGACY_SIZE_FIELDS, REMOVED_TIMESTAMP_FIELDS
 from common import ConfigurationError
 from common import create_kibana_client
 from common import get_application_version
@@ -30,6 +31,8 @@ INDICES_DATA_VIEW_ID = "elastic-statistics-indices-data-view"
 HOURLY_DATA_VIEW_ID = "elastic-statistics-hourly-data-view"
 TOP_ALIASES_DASHBOARD_ID = "elastic-statistics-top-aliases"
 HOURLY_DOCUMENTS_DASHBOARD_ID = "elastic-statistics-hourly-index-documents"
+HOURLY_SIZE_VISUALIZATION_ID = "elastic-statistics-hourly-index-size-line"
+TIME_RANGE_DESCRIPTION = "Difference between first and last @timestamp (seconds)"
 INDEX_METADATA_CONFIGURATION_DEFAULTS = {
     "index_metadata_name_prefix": "prefix",
     "index_metadata_name_application": "application",
@@ -308,7 +311,11 @@ def mappings_with_index_metadata(
         )
 
     mapping_properties = mappings["properties"]
-    conflicting_fields = sorted(set(metadata_fields).intersection(mapping_properties))
+    # Metadata names are shared by both indices, including older rollover generations.
+    reserved = set(mapping_properties).union(
+        LEGACY_SIZE_FIELDS, LEGACY_HOURLY_SIZE_FIELDS, REMOVED_TIMESTAMP_FIELDS
+    )
+    conflicting_fields = sorted(set(metadata_fields).intersection(reserved))
     if conflicting_fields:
         raise ConfigurationError(
             "Index metadata fields cannot replace built-in statistics fields: "
@@ -393,12 +400,20 @@ def setup_elasticsearch(es_client, config) -> None:
 def expected_data_view(data_view_id: str, index_name: str) -> dict[str, Any]:
     """Return the data-view settings owned by this project."""
     LOGGER.debug("Running expected_data_view")
+    sizes = LEGACY_SIZE_FIELDS if data_view_id == INDICES_DATA_VIEW_ID else LEGACY_HOURLY_SIZE_FIELDS
+    formats = {field: {"id": "bytes"} for field, _ in sizes.values()}
+    if data_view_id == INDICES_DATA_VIEW_ID:
+        formats["time_range"] = {
+            "id": "duration",
+            "params": {"inputFormat": "seconds", "outputFormat": "humanize"},
+        }
     return {
         "id": data_view_id,
         "name": index_name,
         "title": index_name,
         "timeFieldName": "@timestamp",
         "allowNoIndex": True,
+        "fieldFormats": formats,
     }
 
 
@@ -445,12 +460,21 @@ def ensure_no_conflicting_data_view(kibana_client, index_name: str) -> bool:
     return True
 
 
-def create_data_view(kibana_client, data_view_id: str, index_name: str) -> None:
-    """Create a data view without replacing an existing incompatible object."""
+def create_data_view(
+    kibana_client, data_view_id: str, index_name: str, *, existing_only: bool = False
+) -> bool:
+    """Synchronize managed fields and return whether the requested view is available."""
     LOGGER.debug("Running create_data_view")
     desired_data_view = expected_data_view(data_view_id, index_name)
     existing_data_view = get_optional_data_view(kibana_client, data_view_id)
-    if existing_data_view is not None:
+    path = f"/api/data_views/data_view/{data_view_id}"
+    if existing_data_view is None:
+        if existing_only or not ensure_no_conflicting_data_view(kibana_client, index_name):
+            return False
+        kibana_client.request_json("POST", "/api/data_views/data_view", {"data_view": desired_data_view})
+        LOGGER.info("Created Kibana data view %s", index_name)
+    else:
+        formats = desired_data_view.pop("fieldFormats")
         differences = configuration_differences(desired_data_view, existing_data_view)
         if differences:
             LOGGER.warning(
@@ -462,18 +486,25 @@ def create_data_view(kibana_client, data_view_id: str, index_name: str) -> None:
                 data_view_id,
                 "; ".join(differences),
             )
-            return
-        LOGGER.info("Kibana data view %s already has the expected configuration", index_name)
-        return
+            return False
+        current = existing_data_view.get("fieldFormats", {})
+        obsolete = (
+            (*LEGACY_SIZE_FIELDS, *REMOVED_TIMESTAMP_FIELDS)
+            if data_view_id == INDICES_DATA_VIEW_ID else LEGACY_HOURLY_SIZE_FIELDS
+        )
+        updated = {key: value for key, value in current.items() if key not in obsolete}
+        updated.update(formats)
+        if current != updated:
+            kibana_client.request_json("POST", path, {"data_view": {"fieldFormats": updated}})
 
-    if not ensure_no_conflicting_data_view(kibana_client, index_name):
-        return
-    kibana_client.request_json(
-        "POST",
-        "/api/data_views/data_view",
-        {"data_view": desired_data_view},
-    )
-    LOGGER.info("Created Kibana data view %s", index_name)
+    if data_view_id == INDICES_DATA_VIEW_ID:
+        attrs = (existing_data_view or {}).get("fieldAttrs", {}).get("time_range", {})
+        if attrs.get("customDescription") != TIME_RANGE_DESCRIPTION:
+            kibana_client.request_json(
+                "POST", f"{path}/fields",
+                {"fields": {"time_range": {"customDescription": TIME_RANGE_DESCRIPTION}}},
+            )
+    return True
 
 
 def get_asset_path(asset_name: str) -> Path:
@@ -776,6 +807,49 @@ def delete_managed_indices(es_client, config: Mapping[str, Any]) -> None:
         LOGGER.info("Deleted Elasticsearch index %s", index_name)
 
 
+def upgrade_hourly_dashboard(kibana_client) -> None:
+    """Patch the legacy size metric and its captions without replacing custom panels."""
+    for kind, object_id in (
+        ("visualization", HOURLY_SIZE_VISUALIZATION_ID),
+        ("dashboard", HOURLY_DOCUMENTS_DASHBOARD_ID),
+    ):
+        existing = get_optional_saved_object(kibana_client, kind, object_id)
+        if not existing:
+            continue
+        attrs = existing["attributes"]
+        changes = {}
+        description = attrs.get("description") or ""
+        if "primary index size per hour in MB" in description:
+            changes["description"] = description.replace("per hour in MB", "per hour in bytes")
+        if kind == "visualization" and "avg_log_size_in_mb" in attrs.get("visState", ""):
+            state = json.loads(attrs["visState"])
+            for agg in state.get("aggs", []):
+                if agg.get("params", {}).get("field") == "avg_log_size_in_mb":
+                    agg["params"]["field"] = "avg_log_size_in_bytes"
+            for series in state.get("params", {}).get("seriesParams", []):
+                if series.get("data", {}).get("label") == "Average size (MB)":
+                    series["data"]["label"] = "Average size (bytes)"
+            changes["visState"] = json.dumps(state, separators=(",", ":"), ensure_ascii=False)
+        if changes:
+            body = {"attributes": changes}
+            if "version" in existing:
+                body["version"] = existing["version"]
+            kibana_client.request_json("PUT", f"/api/saved_objects/{kind}/{object_id}", body)
+
+
+def upgrade_kibana_assets(config) -> None:
+    """Upgrade existing views and the hourly panel even when hourly collection is paused."""
+    client = create_kibana_client(config)
+    backup_existing_assets(client, config)
+    create_data_view(
+        client, INDICES_DATA_VIEW_ID, config["indices_statistics_index_name"], existing_only=True
+    )
+    if create_data_view(
+        client, HOURLY_DATA_VIEW_ID, config["indices_statistics_hourly_index_name"], existing_only=True
+    ):
+        upgrade_hourly_dashboard(client)
+
+
 def setup_kibana(_es_client, config) -> None:
     """Create Kibana data views and dashboards for the configured statistics indices."""
     LOGGER.debug("Running setup_kibana")
@@ -807,12 +881,10 @@ def setup_kibana(_es_client, config) -> None:
         overwrite_assets=bool(config.get("overwrite_assets", False)),
     )
 
-    if config["log_hourly"]:
-        create_data_view(
-            kibana_client,
-            HOURLY_DATA_VIEW_ID,
-            config["indices_statistics_hourly_index_name"],
-        )
+    if config["log_hourly"] and create_data_view(
+        kibana_client, HOURLY_DATA_VIEW_ID, config["indices_statistics_hourly_index_name"]
+    ):
+        upgrade_hourly_dashboard(kibana_client)
         import_dashboard_asset(
             kibana_client,
             HOURLY_DOCUMENTS_DASHBOARD_ID,

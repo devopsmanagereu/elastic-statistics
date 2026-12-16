@@ -93,7 +93,7 @@ imports the Top 10 aliases dashboard from
 When `LOG_HOURLY=true`, it also creates the hourly data view and imports
 [`assets/dashboard/hourly_index_documents_dashboard.ndjson`](assets/dashboard/hourly_index_documents_dashboard.ndjson).
 The hourly dashboard displays both hourly document volume and
-`avg_log_size_in_mb`: the primary index size divided by the index timestamp
+`avg_log_size_in_bytes`: the primary index size divided by the index timestamp
 range in hours.
 
 Kibana setup preserves an existing, different saved object by default. Set
@@ -176,6 +176,73 @@ Setup and collection also check for this migration before writing documents.
 After the schema upgrade, the application uses `statistics_version` from the last
 successful run to select later versioned upgrades when `ELASTIC_STATISTICS_LOG`
 is configured. A failed run is not used as an upgrade baseline.
+
+### Upgrade to 0.18.0
+
+Stop older writers and run `uv run python src/entrypoint.py upgrades` with the
+destination settings. Set `INDICES_STATISTICS_KIBANA_HOST` and
+`INDICES_STATISTICS_KIBANA_PORT` to update existing data views and the hourly
+dashboard in the same run. Without those settings the command upgrades only
+Elasticsearch. You can run it again with Kibana configured. Use `setup_kibana`
+to install missing views and dashboards.
+
+The migration updates both rollover templates and rewrites documents across
+all generations of the configured primary and hourly aliases, even with
+`LOG_HOURLY=false` or no run log. It preserves existing byte values and
+skips completed generations on retries.
+
+| Old field | New field | Historical conversion |
+| --- | --- | --- |
+| `pri_store_size_in_mb` | `pri_store_size_in_bytes` | × 1,048,576 |
+| `store_size_in_mb` | `store_size_in_bytes` | × 1,048,576 |
+| `log_size_avg_in_kb` | `log_size_avg_in_bytes` | × 1,024 |
+| `mb_per_hour` | `bytes_per_hour` | × 1,048,576 |
+| `avg_log_size_in_mb` (hourly) | `avg_log_size_in_bytes` | × 1,048,576 |
+
+New measurements use exact byte counts from Elasticsearch. Historical values
+retain their original precision. Kibana formats all five fields as bytes.
+`docs_per_hour` is rounded to one decimal place. The primary view displays
+`time_range` in approximate human-readable units with seconds as input.
+
+The collector keeps `timestamp_min_as_string` and `timestamp_max_as_string`.
+It uses the numeric bounds only to compute `time_range`. The migration removes
+`timestamp_min`, `timestamp_max`, `timestamp_range_days` and
+`timestamp_range_hours` from document sources. Existing concrete indices retain
+their old field definitions until they are retired or reindexed.
+
+### Migrate primary index statistics to a new index
+
+Use `migrate[indices;<old_indices_statistics_index>;<new_indices_statistics_index>]`
+to copy every document visible through a source index or alias on the statistics
+storage cluster. Pause writers to both indices first. Run the module on its own
+and quote the selector so the shell passes the semicolons through.
+
+```bash
+uv run python src/entrypoint.py 'migrate[indices;indices_statistics_old;indices_statistics_new]'
+```
+
+The same selector works with `--modules` or the `MODULES` environment variable.
+The source includes all clusters and rollover generations, regardless of
+collection filters. The module uses the current `IndexStatistics` model,
+recomputes each ID as `cluster_uuid#index`, and converts historical sizes to
+bytes. It preserves the original `statistics_version`, falling back to the old
+`version` field when present. Hourly statistics, snapshots and run logs are
+outside this command's scope.
+
+A missing destination is created with the current mapping and metadata settings.
+With `INDICES_STATISTICS_ILM_POLICY` set, it is created as a rollover alias.
+For an existing destination, the command checks all generations for ID conflicts
+and adds missing fields to the write index. Use the same metadata field names
+as the source. Missing identity fields, unmapped data, duplicate IDs and
+overlapping source and destination indices stop the migration before bulk writes.
+
+Bulk requests use `create` to prevent overwrites. The command verifies the
+destination count after refresh. A bulk failure can leave a partial copy.
+Check the retained files in `bulk/` before retrying with a fresh destination.
+The source stays intact. After verification, set `INDICES_STATISTICS_INDEX_NAME`
+to the new name before resuming collection.
+
+### Index metadata
 
 Both the primary and hourly statistics documents contain index metadata. For a
 regular index, the first segment is the prefix, the last is the ILM sequence

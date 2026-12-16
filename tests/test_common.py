@@ -944,3 +944,67 @@ def test_upgrade_0_17_0_keeps_a_failed_rename_pending(monkeypatch):
     client.indices.put_mapping.assert_called_once_with(
         index="statistics-runs-000001", meta={upgrades.STATISTICS_VERSION_MIGRATION: True}
     )
+
+
+@pytest.mark.unit
+def test_upgrade_0_18_0_retries_incomplete_generations_and_migrates_disabled_hourly(monkeypatch):
+    """Update templates and both aliases without depending on a run log."""
+    monkeypatch.setattr(common, "get_application_version", lambda: "0.18.0")
+    client = Mock()
+    client.options.return_value = client
+    config = {
+        "indices_statistics_index_name": "primary",
+        "indices_statistics_hourly_index_name": "hourly",
+        "log_hourly": False,
+    }
+    mappings = {}
+    templates = {}
+    for alias, field in (("primary", "mb_per_hour"), ("hourly", "avg_log_size_in_mb")):
+        properties = {"statistics_version": {"type": "keyword"}, field: {"type": "double"}}
+        if alias == "primary":
+            properties["timestamp_min"] = {"type": "date"}
+        templates[alias + "-template"] = {
+            "created_date_millis": 123,
+            "template": {"mappings": {"properties": properties.copy()}},
+        }
+        for suffix in ("000001", "000002"):
+            mappings[f"{alias}-{suffix}"] = {
+                "dynamic": "strict", "properties": properties.copy(), "_meta": {"owner": "keep"},
+            }
+
+    def get_mapping(*, index, **kwargs):
+        return {
+            name: {"mappings": mapping} for name, mapping in mappings.items()
+            if isinstance(index, tuple) or name.startswith(index + "-")
+        }
+
+    def put_mapping(*, index, properties=None, meta=None):
+        mappings[index]["properties"].update(properties or {})
+        if meta:
+            mappings[index]["_meta"] = meta
+
+    client.indices.get_mapping.side_effect = get_mapping
+    client.indices.put_mapping.side_effect = put_mapping
+    client.indices.get_index_template.side_effect = lambda name: {
+        "index_templates": [{"name": name, "index_template": templates[name]}]
+    }
+    success = {"timed_out": False, "failures": [], "version_conflicts": 0, "updated": 2}
+    client.update_by_query.side_effect = [success, {**success, "timed_out": True}, success, success, success]
+    with pytest.raises(RuntimeError, match="0.18.0 did not complete for primary-000002"):
+        run_pending_upgrades(client, config)
+    assert mappings["primary-000002"]["_meta"] == {"owner": "keep"}
+    run_pending_upgrades(client, config)
+    run_pending_upgrades(client, config)
+    assert [c.kwargs["index"] for c in client.update_by_query.call_args_list] == [
+        "primary-000001", "primary-000002", "primary-000002", "hourly-000001", "hourly-000002",
+    ]
+    assert client.indices.put_index_template.call_count == 2
+    for template in templates.values():
+        assert "created_date_millis" not in template
+        properties = template["template"]["mappings"]["properties"]
+        assert not {"timestamp_min", "mb_per_hour", "avg_log_size_in_mb"}.intersection(properties)
+    for name, mapping in mappings.items():
+        assert mapping["_meta"] == {"owner": "keep", upgrades.BYTE_SIZE_MIGRATION: True}
+        field = "avg_log_size_in_bytes" if name.startswith("hourly") else "bytes_per_hour"
+        assert mapping["properties"][field] == {"type": "double"}
+    client.search.assert_not_called()

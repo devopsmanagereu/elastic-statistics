@@ -64,9 +64,9 @@ class BulkWriter:
         self, operation, target_index, document, document_id=None, *,
         replace=False, require_alias=False,
     ):
-        """Append one complete index or update operation without sending it."""
+        """Append one complete create, index or update operation without sending it."""
         LOGGER.debug("Running BulkWriter.add")
-        if operation not in {"index", "update"}:
+        if operation not in {"create", "index", "update"}:
             raise ValueError(f"Unsupported bulk operation: {operation}")
         if operation == "update" and document_id is None:
             raise ValueError("Bulk updates require a document ID")

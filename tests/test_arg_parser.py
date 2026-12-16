@@ -502,3 +502,15 @@ def test_get_config_parses_module_method_selections(dotenv_file, value, expected
     ).get_config()
 
     assert config["modules"] == expected
+
+
+@pytest.mark.unit
+def test_upgrades_accepts_optional_kibana_connection(dotenv_file):
+    config = ArgParser(ArgParser.UPGRADES, argv=[], dotenv_path=dotenv_file).get_config()
+    assert config["indices_statistics_kibana_host"] is None
+    config = ArgParser(
+        ArgParser.UPGRADES, dotenv_path=dotenv_file,
+        argv=["--statistics-kibana-host", "https://example.test", "--statistics-kibana-port", "5601"],
+    ).get_config()
+    assert config["indices_statistics_kibana_host"] == "https://example.test"
+    assert config["indices_statistics_kibana_port"] == "5601"

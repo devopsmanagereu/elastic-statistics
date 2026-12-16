@@ -111,7 +111,7 @@ def get_indices(es_client, indices, ignored_indices=()):
         index=",".join(index_patterns),
         s="index",
         h="index,pri.store.size,store.size,docs.count",
-        bytes="mb",
+        bytes="b",
         format="json",
     )
     dict_indices = {}
@@ -341,8 +341,8 @@ def get_index_stats(
         int(index_settings[index]['settings']['index']['creation_date']) / 1000,
         tz=UTC,
     )
-    index_statistics.pri_store_size_in_mb = int(index_stats_from_cat[0])
-    index_statistics.store_size_in_mb = int(index_stats_from_cat[1])
+    index_statistics.pri_store_size_in_bytes = int(index_stats_from_cat[0])
+    index_statistics.store_size_in_bytes = int(index_stats_from_cat[1])
     index_mapping = es_client.indices.get_mapping(index=index)
     mapping_properties = index_mapping[index]["mappings"].get("properties", {})
     index_statistics.fields_count = count_fields(mapping_properties)
@@ -356,50 +356,37 @@ def get_index_stats(
         track_total_hits=False,
     )
     timestamp_exists = bool(timestamp_matches["hits"]["hits"])
-    if timestamp_exists:
-        if docs_count != 0:
-            result = es_client.search(index=index, size=0, aggs={
-                "timestamp_stats": {
-                    "stats": {
-                        "field": "@timestamp"
-                    }
-                }
-            })
-            index_statistics.timestamp_min = result['aggregations']['timestamp_stats']['min']
-            index_statistics.timestamp_min_as_string = parse_datetime_as_utc(
-                result['aggregations']['timestamp_stats']['min_as_string']
-            )
-            index_statistics.timestamp_max = result['aggregations']['timestamp_stats']['max']
-            index_statistics.timestamp_max_as_string = parse_datetime_as_utc(
-                result['aggregations']['timestamp_stats']['max_as_string']
-            )
-            index_statistics.docs_count = docs_count
-            index_statistics.time_range = (index_statistics.timestamp_max - index_statistics.timestamp_min) / 1000
-            index_statistics.timestamp_range_hours = index_statistics.time_range / 3600
-            index_statistics.timestamp_range_days = index_statistics.timestamp_range_hours / 24
-            index_statistics.log_size_avg_in_kb = index_statistics.pri_store_size_in_mb * 1024 / float(docs_count)
-            if index_statistics.timestamp_range_hours != 0:
-                index_statistics.docs_per_hour = index_statistics.docs_count / index_statistics.timestamp_range_hours
-                index_statistics.mb_per_hour = index_statistics.avg_log_size_in_mb
-                if config["log_hourly"]:
-                    result2 = es_client.search(index=index, size=0, aggs={
-                        "logs_over_time": {
-                            "date_histogram": {
-                                "field": "@timestamp",
-                                "calendar_interval": "hour"
-                            }
-                        }
-                    })
-                    log_to_hourly_index(
-                        statistics_es_client,
-                        index_statistics,
-                        result2,
-                        config,
-                    )
-        else:
-            index_statistics.docs_count = 0
+    index_statistics.docs_count = docs_count
+    index_statistics.log_size_avg_in_bytes = (
+        index_statistics.pri_store_size_in_bytes / docs_count if docs_count else 0
+    )
+    index_statistics.timestamp_min_as_string = None
+    index_statistics.timestamp_max_as_string = None
+    index_statistics.time_range = 0
+    index_statistics.docs_per_hour = 0
+    index_statistics.bytes_per_hour = 0
+    if timestamp_exists and docs_count:
+        result = es_client.search(
+            index=index, size=0, aggs={"timestamp_stats": {"stats": {"field": "@timestamp"}}}
+        )
+        stats = result["aggregations"]["timestamp_stats"]
+        if stats["min"] is not None and stats["max"] is not None:
+            index_statistics.timestamp_min_as_string = parse_datetime_as_utc(stats["min_as_string"])
+            index_statistics.timestamp_max_as_string = parse_datetime_as_utc(stats["max_as_string"])
+            index_statistics.time_range = (stats["max"] - stats["min"]) / 1000
     else:
         LOGGER.info("Index %s has no documents with @timestamp.", index)
+    if index_statistics.time_range > 0:
+        hours = index_statistics.time_range / 3600
+        index_statistics.docs_per_hour = round(docs_count / hours, 1)
+        index_statistics.bytes_per_hour = index_statistics.avg_log_size_in_bytes
+        if config["log_hourly"]:
+            hourly_result = es_client.search(index=index, size=0, aggs={
+                "logs_over_time": {
+                    "date_histogram": {"field": "@timestamp", "calendar_interval": "hour"}
+                }
+            })
+            log_to_hourly_index(statistics_es_client, index_statistics, hourly_result, config)
     target_index = target_index or config["indices_statistics_index_name"]
     update_last_seen_and_bulk_index(
         statistics_es_client,
@@ -483,7 +470,7 @@ def log_to_hourly_index(es_client, index_statistics: IndexStatistics, hourly_res
                 'cluster_uuid': index_statistics.cluster_uuid,
                 'index': index_statistics.index,
                 'docs_count': int(bucket_item['doc_count']),
-                'avg_log_size_in_mb': index_statistics.avg_log_size_in_mb,
+                'avg_log_size_in_bytes': index_statistics.avg_log_size_in_bytes,
             }
             if index_statistics.data_stream is not None:
                 hourly_document['data_stream'] = index_statistics.data_stream

@@ -4,7 +4,7 @@ import argparse
 import json
 import logging
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import os
 from pathlib import Path
 from typing import Any
@@ -12,6 +12,7 @@ from typing import Any
 from dotenv import load_dotenv
 
 from action_registry import DATA_ANALYTICS_MODULE
+from action_registry import MIGRATE_MODULE
 from action_registry import MODULES
 from action_registry import SNAPSHOT_REPOSITORY_ANALYTICS_METHODS
 from action_registry import SNAPSHOT_STATISTICS_MODULE
@@ -168,6 +169,19 @@ def parse_modules(value: str | Sequence[str]) -> dict[str, tuple[str, ...] | Non
             raise ConfigurationError(f"Unsupported module: {module_name}.")
         if module_name in modules:
             raise ConfigurationError(f"MODULES defines {module_name!r} more than once.")
+        if module_name == MIGRATE_MODULE:
+            parts = tuple(part.strip() for part in method_expression[:-1].split(";"))
+            if len(definitions) != 1 or len(parts) != 3 or parts[0] != "indices":
+                raise ConfigurationError(
+                    "Select migrate[indices;<old_index>;<new_index>] on its own."
+                )
+            for name in parts[1:]:
+                if not name or name == "_all" or any(c in name for c in ",*?[]:<> "):
+                    raise ConfigurationError(f"Expected a single index or alias, received {name!r}.")
+            if parts[1] == parts[2]:
+                raise ConfigurationError("Migration source and destination must be different.")
+            modules[module_name] = parts
+            continue
         if not separator:
             modules[module_name] = None
             continue
@@ -240,11 +254,13 @@ class ArgParser:
     SETUP = "setup"
     SETUP_ELASTICSEARCH = "setup_elasticsearch"
     SETUP_KIBANA = "setup_kibana"
+    UPGRADES = "upgrades"
+    MIGRATE = MIGRATE_MODULE
     MODULES_FIELD = ConfigField(
         key="modules",
         environment_variable="MODULES",
         flags=("-m", "--modules"),
-        help_text="Comma-separated modules with optional method lists.",
+        help_text="Comma-separated modules or migrate[indices;<old_index>;<new_index>].",
         default="indices_statistics",
         converter=parse_modules,
     )
@@ -534,6 +550,8 @@ class ArgParser:
             self.SETUP,
             self.SETUP_ELASTICSEARCH,
             self.SETUP_KIBANA,
+            self.UPGRADES,
+            self.MIGRATE,
         }:
             raise ValueError(f"Unsupported configuration profile: {profile}.")
         self.profile = profile
@@ -593,6 +611,10 @@ class ArgParser:
             return "Create the Elasticsearch statistics indices."
         if self.profile == self.SETUP_KIBANA:
             return "Create the Kibana statistics data view and dashboards."
+        if self.profile == self.UPGRADES:
+            return "Upgrade stored statistics and optionally the configured Kibana assets."
+        if self.profile == self.MIGRATE:
+            return "Copy primary statistics to a new index and recalculate document IDs."
         return "Create Elasticsearch statistics indices and Kibana dashboards."
 
     def _fields(self) -> tuple[ConfigField, ...]:
@@ -600,8 +622,14 @@ class ArgParser:
         LOGGER.debug("Running ArgParser._fields")
         if self.profile == self.INDICES_STATISTICS:
             profile_fields = self.INDICES_FIELDS
+        elif self.profile == self.MIGRATE:
+            profile_fields = (self.MODULES_FIELD,)
         elif self.profile == self.SETUP_ELASTICSEARCH:
             profile_fields = self.SETUP_FIELDS
+        elif self.profile == self.UPGRADES:
+            profile_fields = tuple(
+                replace(field, required_when=never_required) for field in self.KIBANA_FIELDS
+            ) + self.ASSET_FIELDS
         else:
             profile_fields = self.SETUP_FIELDS + self.KIBANA_FIELDS + self.ASSET_FIELDS
         return (

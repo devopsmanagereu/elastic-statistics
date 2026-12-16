@@ -1,0 +1,154 @@
+"""Verify migration selection, schema conversion and create-only bulk writes."""
+
+from unittest.mock import Mock, call
+
+import pytest
+
+import entrypoint
+import migrate
+from arg_parser import ArgParser, parse_modules
+from bulk_test_support import decode_bulk, isolated_bulk_directory
+from common import ConfigurationError, STATISTICS_CLIENT_CONFIG_KEY
+
+
+pytestmark = pytest.mark.unit
+SELECTOR = "migrate[indices;old;new]"
+
+
+@pytest.mark.parametrize("argv", [[SELECTOR], ["-m", SELECTOR], []])
+def test_migration_dispatch(monkeypatch, argv):
+    monkeypatch.setenv("PYTHON_DOTENV_DISABLED", "1")
+    monkeypatch.setenv("MODULES", "indices_statistics" if argv else SELECTOR)
+    monkeypatch.setenv("ELASTIC_USERNAME", "user")
+    monkeypatch.setenv("ELASTIC_PASSWORD", "password")
+    runner = Mock()
+    monkeypatch.setattr(entrypoint, "run_script", runner)
+    assert entrypoint.main(argv) == 0
+    script, arguments = runner.call_args.args
+    assert script == "migrate.py"
+    config = ArgParser(ArgParser.MIGRATE, argv=arguments).get_config()
+    assert config["modules"] == {"migrate": ("indices", "old", "new")}
+
+
+@pytest.mark.parametrize("selector", [
+    "migrate", "migrate[]", "migrate[indices;old]", "migrate[indices;;new]",
+    "migrate[indices;old;]", "migrate[indices;old;old]", "migrate[snapshots;old;new]",
+    "migrate[indices;old;new;extra]", "migrate[indices,old,new]", "migrate[indices;*;new]",
+    "migrate[indices;old;_all]", SELECTOR + ",indices_statistics",
+])
+def test_invalid_selector(selector):
+    with pytest.raises(ConfigurationError):
+        parse_modules(selector)
+
+
+def hit(cluster="a", **fields):
+    return {
+        "_index": "old-000001", "_id": f"legacy-{cluster}",
+        "_source": {
+            "@timestamp": "2023-02-01T10:00:00Z", "cluster_uuid": cluster,
+            "index": "logs-sales-000003", "version": "0.12.0", **fields,
+        },
+    }
+
+
+@pytest.fixture
+def migration(monkeypatch):
+    client = Mock()
+    client.indices.exists.return_value = False
+    client.indices.refresh.return_value = {"_shards": {"failed": 0}}
+    client.count.return_value = {"count": 1, "_shards": {"failed": 0}}
+    client.bulk.return_value = {"errors": False, "items": [{"create": {"status": 201}}]}
+    scan = Mock(return_value=[hit()])
+    monkeypatch.setattr(migrate, "scan", scan)
+    config = {"modules": parse_modules(SELECTOR), STATISTICS_CLIENT_CONFIG_KEY: client}
+    return client, scan, config
+
+
+def test_all_clusters_use_current_model_and_new_ids(migration):
+    client, scan, config = migration
+    client.count.return_value["count"] = 2
+    client.bulk.return_value["items"] *= 2
+    first = hit(alias="sales", store_size_in_mb=2, mb_per_hour=1.5, timestamp_min=0,
+                timestamp_max=3600000, docs_per_hour=3.123, snapshots=["old"], state="deleted")
+    second = hit("b", statistics_version="0.17.0", store_size_in_bytes=345, store_size_in_mb=3)
+    scan.return_value = [first, second]
+    collection = Mock()
+
+    migrate.run_migrate(collection, config)
+
+    assert not collection.mock_calls
+    scan.assert_called_once_with(client, index="old")
+    create = client.indices.create.call_args.kwargs
+    assert create["index"] == "new"
+    assert create["mappings"]["properties"]["store_size_in_bytes"] == {"type": "long"}
+    assert client.count.call_args_list == [call(index="old"), call(index="new")]
+    one, a, two, b = decode_bulk(client.bulk.call_args.kwargs["operations"])
+    assert one == {"create": {"_index": "new", "_id": "a#logs-sales-000003"}}
+    assert two == {"create": {"_index": "new", "_id": "b#logs-sales-000003"}}
+    assert a["statistics_version"] == "0.12.0"
+    assert a["state"] == "deleted"
+    assert a["alias"] == ["sales"] and a["alias_found"]
+    assert a["application"] == "sales" and a["ilm_seq_num"] == "000003"
+    assert a["store_size_in_bytes"] == 2 * 1024**2
+    assert a["bytes_per_hour"] == 1.5 * 1024**2
+    assert a["docs_per_hour"] == 3.1 and a["time_range"] == 3600
+    assert not {"version", "timestamp_min", "store_size_in_mb", "snapshots"}.intersection(a)
+    assert first["_source"]["version"] == "0.12.0"
+    assert b["statistics_version"] == "0.17.0" and b["store_size_in_bytes"] == 345
+
+
+def test_legacy_flat_stream_metadata():
+    fields = {"type": "logs", "dataset": "sales", "namespace": "default"}
+    source = hit(index=".ds-logs-sales-default-2025.10.10-000003", **fields)["_source"]
+    result = migrate.convert_index_statistics(source, {}).to_document()
+    assert result["data_stream"] == fields
+    assert result["ilm_seq_date"] == "2025.10.10"
+    assert fields.keys().isdisjoint(result)
+
+
+@pytest.mark.parametrize(("invalid", "reason"), [
+    (hit(), "Duplicate recalculated ID"),
+    (hit("b", cluster_uuid=""), "cluster_uuid"),
+    (hit("b", index=None), "index"),
+    (hit("b", **{"@timestamp": None}), "@timestamp"),
+    (hit("b", unknown="custom"), "Unmapped fields"),
+])
+def test_invalid_document_aborts_before_any_write(migration, invalid, reason):
+    client, scan, config = migration
+    scan.return_value = [hit(), invalid]
+    with pytest.raises(ValueError, match=f"old-000001/.*{reason}"):
+        migrate.run_migrate(client, config)
+    client.bulk.assert_not_called()
+    client.indices.create.assert_not_called()
+
+
+def test_overlap_and_conflicts_in_old_rollover_generations(migration):
+    client, scan, config = migration
+    client.indices.exists.return_value = True
+    client.indices.get.return_value = {
+        f"new-{i}": {"aliases": {"new": {"is_write_index": i == 2}}, "mappings": {}}
+        for i in (1, 2)
+    }
+    client.indices.get_mapping.return_value = {"new-1": {}}
+    with pytest.raises(ConfigurationError, match="share a physical index"):
+        migrate.run_migrate(client, config)
+    client.indices.get_mapping.return_value = {"old-1": {}}
+    scan.side_effect = [[hit()], [{"_id": "a#logs-sales-000003", "_index": "new-1"}]]
+    with pytest.raises(ConfigurationError, match="Destination already contains new-1/"):
+        migrate.run_migrate(client, config)
+    client.indices.put_mapping.assert_not_called()
+    client.bulk.assert_not_called()
+
+
+def test_bulk_conflict_is_reported(migration):
+    client, _, config = migration
+    client.bulk.return_value = {"errors": True, "items": [{"create": {"status": 409}}]}
+    with pytest.raises(RuntimeError, match="409"):
+        migrate.run_migrate(client, config)
+
+
+def test_checks_final_count(migration):
+    client, _, config = migration
+    client.count.side_effect = [{"count": n, "_shards": {"failed": 0}} for n in (1, 0)]
+    with pytest.raises(RuntimeError, match="Expected 1 documents in new, found 0"):
+        migrate.run_migrate(client, config)

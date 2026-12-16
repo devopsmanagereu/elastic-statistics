@@ -303,7 +303,7 @@ def test_create_hourly_index_uses_the_hourly_mapping_when_missing():
             }
         },
         "docs_count": {"type": "long"},
-        "avg_log_size_in_mb": {"type": "double"},
+        "avg_log_size_in_bytes": {"type": "double"},
     }
     assert HOURLY_INDICES_STATISTICS_MAPPINGS["runtime"]["application"]["type"] == "keyword"
 
@@ -762,6 +762,9 @@ def test_create_data_view_accepts_a_matching_existing_object():
     # setup (init)
     calls = []
     expected = expected_data_view(INDICES_DATA_VIEW_ID, "indices_statistics")
+    expected["fieldAttrs"] = {
+        "time_range": {"customDescription": "Difference between first and last @timestamp (seconds)"}
+    }
 
     class KibanaClient:
         """Return the previously created data view."""
@@ -781,6 +784,65 @@ def test_create_data_view_accepts_a_matching_existing_object():
     assert calls == [
         ("GET", f"/api/data_views/data_view/{INDICES_DATA_VIEW_ID}", None)
     ]
+
+
+@pytest.mark.unit
+def test_existing_data_view_updates_only_managed_formats_and_description():
+    client = Mock()
+    existing = expected_data_view(INDICES_DATA_VIEW_ID, "statistics")
+    existing["fieldFormats"] = {"docs_count": {"id": "number"}, "mb_per_hour": {"id": "number"}}
+    client.request_json.return_value = {"data_view": existing}
+    create_data_view(client, INDICES_DATA_VIEW_ID, "statistics")
+
+    path = f"/api/data_views/data_view/{INDICES_DATA_VIEW_ID}"
+    assert client.request_json.call_args_list == [
+        call("GET", path),
+        call("POST", path, {"data_view": {"fieldFormats": {
+            "docs_count": {"id": "number"},
+            "pri_store_size_in_bytes": {"id": "bytes"},
+            "store_size_in_bytes": {"id": "bytes"},
+            "log_size_avg_in_bytes": {"id": "bytes"},
+            "bytes_per_hour": {"id": "bytes"},
+            "time_range": {
+                "id": "duration", "params": {"inputFormat": "seconds", "outputFormat": "humanize"},
+            },
+        }}}),
+        call("POST", f"{path}/fields", {"fields": {"time_range": {
+            "customDescription": "Difference between first and last @timestamp (seconds)",
+        }}}),
+    ]
+    assert expected_data_view(HOURLY_DATA_VIEW_ID, "hourly")["fieldFormats"] == {
+        "avg_log_size_in_bytes": {"id": "bytes"}
+    }
+
+
+@pytest.mark.unit
+def test_upgrade_hourly_dashboard_preserves_user_changes_and_is_repeatable():
+    client = Mock()
+    objects = {}
+    for obj in parse_dashboard_asset("hourly_index_documents_dashboard.ndjson"):
+        obj["attributes"]["title"] = "Custom title"
+        path = f"/api/saved_objects/{obj['type']}/{obj['id']}"
+        objects[path] = obj
+    expected = deepcopy(objects)
+    for obj in objects.values():
+        attrs = obj["attributes"]
+        attrs["description"] = attrs["description"].replace("in bytes", "in MB")
+        if "visState" in attrs:
+            attrs["visState"] = attrs["visState"].replace(
+                "avg_log_size_in_bytes", "avg_log_size_in_mb"
+            ).replace("Average size (bytes)", "Average size (MB)")
+
+    def request(method, path, body=None):
+        if method == "PUT":
+            objects[path]["attributes"].update(body["attributes"])
+        return objects[path]
+
+    client.request_json.side_effect = request
+    setup_script.upgrade_hourly_dashboard(client)
+    setup_script.upgrade_hourly_dashboard(client)
+    assert objects == expected
+    assert sum(c.args[0] == "PUT" for c in client.request_json.call_args_list) == 2
 
 
 @pytest.mark.unit
@@ -1112,7 +1174,7 @@ def test_delete_all_assets_removes_only_managed_objects_data_views_and_indices(
             "hourly_index_documents_dashboard.ndjson",
             "elastic-statistics-hourly-index-documents",
             HOURLY_DATA_VIEW_ID,
-            {"docs_count", "avg_log_size_in_mb"},
+            {"docs_count", "avg_log_size_in_bytes"},
         ),
     ),
 )
