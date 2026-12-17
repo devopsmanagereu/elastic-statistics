@@ -3,7 +3,6 @@
 from elasticsearch9 import exceptions
 from elastic_transport import ApiResponseMeta, NodeConfig, HttpHeaders
 from elasticsearch9.helpers import scan
-from IndexStatistics import IndexStatistics
 from action_registry import DATA_ANALYTICS_MODULE
 from action_registry import get_module_methods
 from arg_parser import ArgParser, parse_repository_names
@@ -29,16 +28,6 @@ def get_default_methods() -> tuple[str, ...]:
     LOGGER.debug("Running get_default_methods")
     return ("ps",)
 
-
-def get_no_lifecycle_indices(all_indices):
-    """Return statistics documents for indices that have no lifecycle policy."""
-    LOGGER.debug("Running get_no_lifecycle_indices")
-    result = []
-    for index in all_indices:
-        statistics = IndexStatistics.from_source(index['_source'])
-        if statistics.state == "no_lifecycle":
-            result.append(index)
-    return result
 
 # TODO replace request for loaded data
 def get_docs_count_zero_indices_in_last_48hours(es_client, config):

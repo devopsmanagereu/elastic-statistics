@@ -1140,7 +1140,7 @@ def test_get_index_stats_checks_for_timestamp_values(caplog, mapping, timestamp_
             "max_as_string": "2026-01-01T00:00:00Z",
         }}},
     ]
-    statistics = IndexStatistics.from_source(statistics_hit(index, "no_lifecycle")["_source"])
+    statistics = IndexStatistics.from_source(statistics_hit(index, "is_write_index")["_source"])
     storage = ElasticsearchClientWithBulkRequest()
 
     with caplog.at_level(logging.INFO, logger="indices_statistics"):
@@ -1172,6 +1172,8 @@ def test_get_index_stats_checks_for_timestamp_values(caplog, mapping, timestamp_
     else:
         assert f"Index {index} has no documents with @timestamp." in caplog.messages
     document = storage.bulk_body[1]
+    assert document["state"] == "indexing_complete"
+    assert document["is_write_index"] is False
     assert not {"timestamp_min", "timestamp_max", "timestamp_range_hours", "timestamp_range_days"} & document.keys()
     assert document["time_range"] == document["bytes_per_hour"] == document["docs_per_hour"] == 0
     assert source.search.call_args_list == expected_calls
@@ -1274,13 +1276,15 @@ def test_get_index_stats_uses_exact_bytes_and_rounds_only_the_document_rate():
     ]
     storage = ElasticsearchClientWithBulkRequest()
     get_index_stats(
-        source, storage, IndexStatistics.from_source(statistics_hit(index, "no_lifecycle")["_source"]),
-        index_aliases_object=[],
+        source, storage, IndexStatistics.from_source(statistics_hit(index, "indexing_complete")["_source"]),
+        index_aliases_object=[{"index": index, "alias": "logs-app", "is_write_index": "true"}],
         index_settings={index: {"settings": {"index": {"creation_date": "1767225600000"}}}},
         index_stats_from_cat=("1001", "2002", "5"), is_new=True,
         config={"indices_statistics_index_name": "statistics", "log_hourly": False},
     )
     document = storage.bulk_body[1]
+    assert document["state"] == "is_write_index"
+    assert document["is_write_index"] is True
     assert document["time_range"] == 10800
     assert document["docs_per_hour"] == 1.7
     assert document["pri_store_size_in_bytes"] == 1001

@@ -299,19 +299,10 @@ def get_index_stats(
         data_stream,
         config,
     )
-    lifecycle_settings = {}
-    if 'lifecycle' in index_settings[index]['settings']['index']:
-        lifecycle_settings = index_settings[index]['settings']['index']['lifecycle']
-        index_statistics.rollover_alias = lifecycle_settings.get('rollover_alias')
-        if "true" == is_write_index(index, index_aliases_object):
-            index_statistics.state = "is_write_index"
-            index_statistics.is_write_index = True
-        else:
-            index_statistics.state = "indexing_complete"
-            index_statistics.is_write_index = False
-    else:
-        index_statistics.state = "no_lifecycle"
-        index_statistics.is_write_index = False
+    lifecycle_settings = index_settings[index]["settings"]["index"].get("lifecycle", {})
+    index_statistics.rollover_alias = lifecycle_settings.get("rollover_alias")
+    index_statistics.is_write_index = is_write_index(index, index_aliases_object) == "true"
+    index_statistics.state = "is_write_index" if index_statistics.is_write_index else "indexing_complete"
     aliases_for_index = get_aliases_for_index(index, index_aliases_object)
     index_statistics.aliases = aliases_for_index
     ilm_explain_result = es_client.ilm.explain_lifecycle(index=index)
