@@ -25,7 +25,7 @@ def test_generate_e2e_certificates(tmp_path):
     }
     for name in ("ca", "es01"):
         key = output / name / f"{name}.key"
-        assert key.read_bytes().startswith(b"-----BEGIN RSA PRIVATE KEY-----")
+        assert key.read_bytes().startswith(b"-----BEGIN RSA PRIVATE KEY-----") # pragma: allowlist-secret
         ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER).load_cert_chain(key.with_suffix(".crt"), key)
     for option, address in (
         ("-verify_hostname", "es01"),
