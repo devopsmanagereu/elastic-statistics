@@ -152,6 +152,7 @@ def mark_missing_snapshots_as_deleted(
         statistics.document_id for statistics in observed_statistics
     }
     deleted_documents = []
+    deleted_at = datetime.now(UTC)
     for document in existing_documents:
         statistics = SnapshotStatistics.from_source(document["_source"])
         if not is_name_selected(
@@ -165,6 +166,7 @@ def mark_missing_snapshots_as_deleted(
             and statistics.state != "deleted"
         ):
             statistics.state = "deleted"
+            statistics.last_update = deleted_at
             deleted_documents.append((document["_index"], statistics))
     with bulk_write_session(statistics_es_client, config):
         bulk_index_documents(statistics_es_client, deleted_documents, operation="update")

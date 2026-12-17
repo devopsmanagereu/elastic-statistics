@@ -171,10 +171,11 @@ For a data-stream backing index, both the primary and hourly statistics
 documents include the ECS `data_stream` object with `type`, `dataset`, and
 `namespace` fields.
 
-Primary index and snapshot documents keep `last_seen`, the most recent time the
-object was found in the source cluster. Their `last_update` is refreshed at the
-same time. If an object disappears in a later run, its state becomes `deleted`
-while both timestamps preserve its last observed values.
+When a collection run finds an index or snapshot in the source cluster, it
+refreshes both `last_seen` and `last_update` on the primary document. If the
+object disappears, `last_update` records when the collector marks it as
+`deleted`. `last_seen` retains the last observation time. Subsequent runs
+leave both timestamps unchanged while the object remains absent.
 
 Every document written to the primary, hourly, snapshot, and run-log indices
 stores the application release from `pyproject.toml` in `statistics_version`.

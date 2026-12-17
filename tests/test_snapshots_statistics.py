@@ -1,6 +1,7 @@
 """Unit tests for the snapshot-statistics entry-point guards."""
 
 from datetime import UTC, datetime
+from unittest.mock import Mock
 
 import pytest
 
@@ -232,8 +233,11 @@ def test_collect_snapshot_statistics_sets_last_seen_for_the_whole_bulk_request()
 
 
 @pytest.mark.unit
-def test_mark_missing_snapshots_as_deleted_preserves_last_observed_timestamps():
-    """Verify missing snapshots become deleted without changing their seen time."""
+def test_missing_snapshot_refreshes_last_update_and_preserves_last_seen(monkeypatch):
+    """Record when the snapshot was marked deleted without advancing last_seen."""
+    clock = Mock(wraps=datetime)
+    clock.now.return_value = datetime(2026, 1, 4, 12, 30, tzinfo=UTC)
+    monkeypatch.setattr("snapshots_statistics.datetime", clock)
     last_seen = datetime(2026, 1, 2, tzinfo=UTC)
     last_update = datetime(2026, 1, 3, tzinfo=UTC)
 
@@ -272,18 +276,19 @@ def test_mark_missing_snapshots_as_deleted_preserves_last_observed_timestamps():
     document = client.operations[1]["script"]["params"]["document"]
     assert document["state"] == "deleted"
     assert document["last_seen"] == "2026-01-02T00:00:00Z"
-    assert document["last_update"] == "2026-01-03T00:00:00Z"
+    assert document["last_update"] == "2026-01-04T12:30:00Z"
 
 
 @pytest.mark.unit
-def test_mark_missing_snapshots_does_not_delete_an_ignored_snapshot():
-    """Verify ignored stored snapshots remain untouched when absent from a run."""
+@pytest.mark.parametrize(("state", "ignored"), [("active", ("logs-*",)), ("deleted", ())])
+def test_missing_snapshot_skips_ignored_or_already_deleted_snapshots(state, ignored):
+    """Keep ignored and already deleted snapshots unchanged across runs."""
     class BulkStatisticsClient:
-        """Reject writes because the ignored snapshot must stay unchanged."""
+        """Reject writes for skipped snapshots."""
 
         def bulk(self, **_kwargs):
-            """Fail if the ignored snapshot is marked deleted."""
-            pytest.fail("An ignored snapshot must not be marked deleted.")
+            """Fail if a skipped snapshot is updated."""
+            pytest.fail("The skipped snapshot must remain unchanged.")
 
     mark_missing_snapshots_as_deleted(
         BulkStatisticsClient(),
@@ -298,12 +303,12 @@ def test_mark_missing_snapshots_does_not_delete_an_ignored_snapshot():
                     "repository_name": "repository",
                     "repository_type": "fs",
                     "repository_priority": 1,
-                    "state": "active",
+                    "state": state,
                 },
             }
         ],
         [],
-        {"snapshots": ("*",), "ignored_snapshots": ("logs-*",)},
+        {"snapshots": ("*",), "ignored_snapshots": ignored},
     )
 
 
@@ -344,7 +349,6 @@ def test_runner_stages_new_existing_and_deleted_snapshots_before_bulk(monkeypatc
             assert len(source.snapshot_requests) == 2
             lines = decode_bulk(operations)
             requests.append(lines)
-            assert lines[-1]["script"]["params"]["document"]["state"] == "deleted"
             return {
                 "errors": False,
                 "items": [{next(iter(item)): {"status": 200}} for item in lines[::2]],
@@ -357,6 +361,10 @@ def test_runner_stages_new_existing_and_deleted_snapshots_before_bulk(monkeypatc
     run_snapshot_statistics(source, config)
 
     assert len(requests) == 1
+    deleted = requests[0][-1]["script"]["params"]["document"]
+    assert deleted["state"] == "deleted"
+    assert deleted["last_update"]
+    assert "last_seen" not in deleted
     assert requests[0][::2] == [
         {"update": {"_index": "snapshot-statistics-000001", "_id": "cluster-uuid#repository#repository-snapshot"}},
         {"index": {"_index": "snapshot-statistics", "_id": "cluster-uuid#archive#archive-snapshot"}},

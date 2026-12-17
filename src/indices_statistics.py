@@ -500,6 +500,7 @@ def process_non_deleted_indices(es_client, is_indices, current_cluster_indices, 
     )
     observed_documents = []
     deleted_documents = []
+    deleted_at = datetime.now(UTC)
     for item in is_indices_filtered:
         LOGGER.debug(f"Print item: {item}")
         index_statistics = IndexStatistics.from_source(item['_source'])
@@ -515,6 +516,7 @@ def process_non_deleted_indices(es_client, is_indices, current_cluster_indices, 
         else:
             LOGGER.debug(f"Index {index_statistics.index} does not exist in cluster")
             index_statistics.state = "deleted"
+            index_statistics.last_update = deleted_at
             deleted_documents.append((item['_index'], index_statistics))
 
     update_last_seen_and_bulk_index(es_client, observed_documents, operation="update")
@@ -576,8 +578,11 @@ def process_all_cluster_indices(
             index_settings = get_index_settings(es_client, index)
             docs_count = int(cluster_indices[index][2])
             data_stream = data_streams_by_backing_index.get(index)
-            # This will update document with stats, which has is_write_index from previous run
-            if is_new or (index_statistics.state == "is_write_index" and docs_count != 0):
+            if (
+                is_new
+                or index_statistics.state == "deleted"
+                or (index_statistics.state == "is_write_index" and docs_count != 0)
+            ):
                 LOGGER.debug(f"Collecting statistics for index {index}")
                 get_index_stats(
                     es_client,

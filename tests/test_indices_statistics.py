@@ -192,8 +192,11 @@ def test_get_indices_respects_include_and_ignored_patterns():
 
 
 @pytest.mark.unit
-def test_process_non_deleted_indices_marks_missing_objects_deleted_without_dates():
-    """Verify missing index documents retain their last observed timestamps."""
+def test_missing_index_refreshes_last_update_and_preserves_last_seen(monkeypatch):
+    """Record when the index was marked deleted without advancing last_seen."""
+    clock = Mock(wraps=datetime)
+    clock.now.return_value = datetime(2026, 1, 4, 12, 30, tzinfo=timezone.utc)
+    monkeypatch.setattr("indices_statistics.datetime", clock)
     previous_last_seen = datetime(2026, 1, 2, tzinfo=timezone.utc)
     previous_last_update = datetime(2026, 1, 3, tzinfo=timezone.utc)
 
@@ -231,7 +234,7 @@ def test_process_non_deleted_indices_marks_missing_objects_deleted_without_dates
     assert document["state"] == "deleted"
     assert document["statistics_version"] == get_application_version()
     assert document["last_seen"] == "2026-01-02T00:00:00Z"
-    assert document["last_update"] == "2026-01-03T00:00:00Z"
+    assert document["last_update"] == "2026-01-04T12:30:00Z"
 
 
 @pytest.mark.unit
@@ -404,6 +407,37 @@ def test_get_data_streams_by_backing_index_skips_ignored_streams_before_parsing(
         }
     }
     assert "Cannot parse data-stream metadata" not in caplog.text
+
+
+@pytest.mark.unit
+def test_reappearing_index_refreshes_state_and_both_timestamps():
+    """Refresh a previously deleted index even if it is empty."""
+    index = "logs-app-000001"
+    stored = statistics_hit(index, "deleted")
+    stored["_source"]["last_update"] = "2026-01-03T00:00:00Z"
+    storage = ElasticsearchClientWithBulkRequest()
+    storage.search = Mock(return_value={"hits": {"total": {"value": 1}, "hits": [stored]}})
+    source = Mock()
+    source.indices.get_settings.return_value = {
+        index: {"settings": {"index": {"creation_date": "1767225600000"}}}
+    }
+    source.indices.get_mapping.return_value = {index: {"mappings": {}}}
+    source.ilm.explain_lifecycle.return_value = {"indices": {index: {"managed": False}}}
+    source.search.return_value = {"hits": {"hits": []}}
+
+    process_all_cluster_indices(
+        source,
+        storage,
+        is_indices=[stored],
+        cluster_indices={index: ("0", "0", "0")},
+        index_aliases=[],
+        config={**statistics_config(), "cluster_uuid": "cluster-uuid", "log_hourly": False},
+    )
+
+    document = storage.bulk_body[1]["script"]["params"]["document"]
+    assert document["state"] == "indexing_complete"
+    assert document["last_update"] == document["last_seen"]
+    assert document["last_update"] != stored["_source"]["last_update"]
 
 
 @pytest.mark.unit
@@ -774,6 +808,7 @@ def test_get_index_stats_sets_rollover_date_only_after_rollover_completes(
         2026, 1, 1, tzinfo=timezone.utc
     )
     assert statistics.last_update.tzinfo == timezone.utc
+    assert statistics.last_update == statistics.last_seen
 
 
 @pytest.mark.unit
