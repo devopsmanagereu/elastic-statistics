@@ -9,6 +9,11 @@ import sys
 
 from dotenv import dotenv_values
 
+if __package__:
+    from . import certs
+else:
+    import certs
+
 
 E2E_TESTS_DIRECTORY = Path(__file__).resolve().parent
 TESTS_DIRECTORY = E2E_TESTS_DIRECTORY.parent
@@ -40,7 +45,7 @@ def parse_arguments() -> argparse.Namespace:
         nargs="?",
         choices=("init", "setup", "teardown"),
         help=(
-            "init starts services; setup creates e2e Elasticsearch resources; "
+            "init prepares TLS certificates and starts services; setup creates e2e Elasticsearch resources; "
             "teardown stops services and deletes volumes."
         ),
     )
@@ -130,11 +135,13 @@ def main() -> int:
             setup_e2e_resources()
             return 0
 
-        compose_command = (
-            ["docker", "compose", "up", "-d"]
-            if arguments.command == "init"
-            else ["docker", "compose", "down", "-v"]
-        )
+        if arguments.command == "init":
+            certs_dir = E2E_TESTS_DIRECTORY / "certs"
+            if not all((certs_dir / path).is_file() for path in certs.FILES):
+                certs.generate_certificates(certs_dir)
+            compose_command = ["docker", "compose", "up", "-d"]
+        else:
+            compose_command = ["docker", "compose", "down", "-v"]
         subprocess.run(compose_command, cwd=E2E_TESTS_DIRECTORY, check=True)
         if arguments.command == "teardown":
             CREATED_RESOURCES_PATH.unlink(missing_ok=True)

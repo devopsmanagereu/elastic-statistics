@@ -36,8 +36,23 @@ The e2e tests load Elasticsearch connection details from `.env` using `ELASTIC_H
 `http://` or `https://`; for a private TLS CA, set `CA_CERTS` to one or more
 comma-separated PEM paths.
 
-The compose setup is based on Elastic's example and modified to use pre-generated
-certificates and keystore.
+Before starting Compose, `init` uses OpenSSL 3 or later to generate the CA and
+node certificates in `tests/e2e_tests/certs/` on the first run. Git ignores
+this directory. Later runs reuse the complete set. If only some files exist,
+`init` stops before starting Compose to avoid overwriting existing keys.
+To generate certificates manually from the repository root, run
+
+```bash
+python3 tests/e2e_tests/certs.py
+```
+
+The script creates `ca/ca.crt`, `ca/ca.key`, `es01/es01.crt` and `es01/es01.key`.
+The node certificate covers `es01`, `localhost` and `127.0.0.1` for 1,095 days.
+Use `--output-dir PATH` for a separate set. To replace both existing key pairs,
+stop the stack, run the script with `--force`, then restart the stack so all
+services load the new CA. Use these keys only for local E2E tests.
+
+To configure the Elasticsearch keystore, run
 
 ```bash
 docker exec -ti tests-es01-1 bash

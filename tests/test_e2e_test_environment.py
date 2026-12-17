@@ -1,11 +1,51 @@
 """Unit tests for end-to-end environment resource creation."""
 
 import argparse
+from unittest.mock import Mock, call
 
 import pytest
 
 import e2e_tests.e2e_test_environment as environment
 from common import ConfigurationError
+
+
+@pytest.mark.unit
+def test_init_generates_certificates_before_compose_and_reuses_them(tmp_path, monkeypatch):
+    """Only the first init needs to generate the four TLS files."""
+    monkeypatch.setattr(environment, "E2E_TESTS_DIRECTORY", tmp_path)
+    monkeypatch.setattr(environment, "parse_arguments", lambda: argparse.Namespace(command="init"))
+    calls = Mock()
+
+    def generate(output_dir):
+        for path in environment.certs.FILES:
+            target = output_dir / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.touch()
+
+    calls.generate.side_effect = generate
+    monkeypatch.setattr(environment.certs, "generate_certificates", calls.generate)
+    monkeypatch.setattr(environment.subprocess, "run", calls.run)
+
+    assert environment.main() == 0
+    assert environment.main() == 0
+    start = call.run(["docker", "compose", "up", "-d"], cwd=tmp_path, check=True)
+    assert calls.mock_calls == [call.generate(tmp_path / "certs"), start, start]
+
+
+@pytest.mark.unit
+def test_init_preserves_incomplete_certificates_and_stops_before_compose(tmp_path, monkeypatch):
+    """A missing file must not cause an existing private key to be replaced."""
+    key = tmp_path / "certs/ca/ca.key"
+    key.parent.mkdir(parents=True)
+    key.write_bytes(b"existing")
+    monkeypatch.setattr(environment, "E2E_TESTS_DIRECTORY", tmp_path)
+    monkeypatch.setattr(environment, "parse_arguments", lambda: argparse.Namespace(command="init"))
+    run = Mock()
+    monkeypatch.setattr(environment.subprocess, "run", run)
+
+    assert environment.main() == 1
+    run.assert_not_called()
+    assert key.read_bytes() == b"existing"
 
 
 class ElasticsearchClientWithSnapshotApi:
