@@ -96,6 +96,12 @@ The hourly dashboard displays both hourly document volume and
 `avg_log_size_in_bytes`: the primary index size divided by the index timestamp
 range in hours.
 
+If the managed data view ID is absent, setup can reuse an existing view with
+the exact configured index pattern and `@timestamp` as its time field. It
+uses the view's actual ID in imported references and leaves the view unchanged.
+If conflicting views prevent a unique match, setup logs their IDs, skips the
+dependent assets and continues with independent dashboards.
+
 Kibana setup preserves an existing, different saved object by default. Set
 `OVERWRITE_ASSETS=true` to replace the bundled saved objects. Set
 `BACKUP_ASSETS` to an existing directory to export managed saved objects and

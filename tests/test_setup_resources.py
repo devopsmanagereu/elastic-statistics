@@ -664,6 +664,8 @@ def test_setup_kibana_creates_data_views_and_imports_both_dashboard_assets(monke
         def request_json(self, method, path, body=None):
             """Record requests and report every managed resource as absent."""
             calls.append(("json", method, path, body))
+            if method == "POST" and path == "/api/data_views/data_view":
+                return body
             if path == "/api/status":
                 return {"version": {"number": "9.5.2"}}
             if method == "GET" and (
@@ -709,6 +711,107 @@ def test_setup_kibana_creates_data_views_and_imports_both_dashboard_assets(monke
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("overwrite", [False, True])
+def test_setup_kibana_reuses_compatible_views_and_resolves_import_references(monkeypatch, overwrite):
+    """A matching index pattern can already have a Kibana-generated ID."""
+    client = Mock()
+    monkeypatch.setattr(setup_script, "create_kibana_client", lambda _: client)
+    views = [
+        {"id": f"user-{name}", "title": name, "name": "Custom name", "timeFieldName": "@timestamp"}
+        for name in ("stats", "hourly")
+    ]
+    saved = {}
+
+    def request(method, path, body=None):
+        assert method == "GET"
+        if path == "/api/status":
+            return {}
+        if path == "/api/data_views":
+            return {"data_view": views}
+        if path in saved:
+            return saved[path]
+        raise KibanaRequestError("Not found", status_code=404)
+
+    def save(asset_name, contents, *, overwrite=False):
+        for line in contents.splitlines():
+            obj = json.loads(line)
+            saved[f"/api/saved_objects/{obj['type']}/{obj['id']}"] = obj
+
+    client.request_json.side_effect = request
+    client.import_saved_objects.side_effect = save
+    config = {
+        "indices_statistics_index_name": "stats",
+        "indices_statistics_hourly_index_name": "hourly",
+        "log_hourly": True,
+        "overwrite_assets": overwrite,
+    }
+    setup_kibana(None, config)
+    setup_kibana(None, config)
+
+    assert client.import_saved_objects.call_count == 2
+    for obj in saved.values():
+        if obj["type"] == "visualization":
+            expected = "user-hourly" if "hourly" in obj["id"] else "user-stats"
+            assert obj["references"][0]["id"] == expected
+        else:
+            assert all(ref["type"] == "visualization" for ref in obj["references"])
+    assert INDICES_DATA_VIEW_ID.encode() in load_dashboard_asset(setup_script.TOP_ALIASES_DASHBOARD_ASSET)
+
+
+@pytest.mark.unit
+def test_setup_uses_id_returned_by_kibana_on_create(monkeypatch):
+    client = Mock()
+    monkeypatch.setattr(setup_script, "create_kibana_client", lambda _: client)
+
+    def request(method, path, body=None):
+        if path == "/api/status":
+            return {}
+        if path == "/api/data_views":
+            return {"data_view": []}
+        if method == "POST" and path == "/api/data_views/data_view":
+            return {"data_view": {**body["data_view"], "id": "actual-id"}}
+        if method == "POST":
+            assert path == "/api/data_views/data_view/actual-id/fields"
+            return {}
+        raise KibanaRequestError("Not found", status_code=404)
+
+    client.request_json.side_effect = request
+    setup_kibana(None, {"indices_statistics_index_name": "stats", "log_hourly": False})
+    client.import_saved_objects.assert_called_once()
+    payload = client.import_saved_objects.call_args.args[1]
+    assert json.loads(payload.splitlines()[0])["references"][0]["id"] == "actual-id"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("conflicts", [
+    [{"id": "other", "name": "stats", "title": "wrong-index", "timeFieldName": "@timestamp"}],
+    [{"id": "other", "title": "stats", "timeFieldName": "other-date"}],
+    [{"id": name, "title": "stats", "timeFieldName": "@timestamp"} for name in ("a", "b")],
+])
+def test_setup_kibana_skips_unresolved_primary_view_and_continues_hourly(monkeypatch, caplog, conflicts):
+    client = Mock()
+    monkeypatch.setattr(setup_script, "create_kibana_client", lambda _: client)
+
+    def request(method, path, body=None):
+        if path == "/api/status":
+            return {}
+        if path == "/api/data_views":
+            return {"data_view": conflicts}
+        if path == f"/api/data_views/data_view/{HOURLY_DATA_VIEW_ID}":
+            return {"data_view": expected_data_view(HOURLY_DATA_VIEW_ID, "hourly")}
+        raise KibanaRequestError("Not found", status_code=404)
+
+    client.request_json.side_effect = request
+    setup_kibana(None, {
+        "indices_statistics_index_name": "stats", "indices_statistics_hourly_index_name": "hourly",
+        "log_hourly": True, "overwrite_assets": True,
+    })
+    client.import_saved_objects.assert_called_once()
+    assert client.import_saved_objects.call_args.args[0] == setup_script.HOURLY_DOCUMENTS_DASHBOARD_ASSET
+    assert f"Skipping {setup_script.TOP_ALIASES_DASHBOARD_ASSET}" in caplog.text
+
+
+@pytest.mark.unit
 def test_setup_kibana_skips_hourly_resources_when_disabled(monkeypatch):
     """Verify Kibana setup omits the hourly data view and dashboard when disabled."""
     calls = []
@@ -719,6 +822,8 @@ def test_setup_kibana_skips_hourly_resources_when_disabled(monkeypatch):
         def request_json(self, method, path, body=None):
             """Record requests and report every managed resource as absent."""
             calls.append((method, path, body))
+            if method == "POST" and path == "/api/data_views/data_view":
+                return body
             if path == "/api/status":
                 return {"version": {"number": "9.5.2"}}
             if method == "GET" and (
@@ -996,6 +1101,8 @@ def test_setup_kibana_imports_future_search_and_visualization_assets(tmp_path, m
 
         def request_json(self, method, path, body=None):
             """Return Kibana status and absence responses needed by setup."""
+            if method == "POST" and path == "/api/data_views/data_view":
+                return body
             if path == "/api/status":
                 return {"version": {"number": "9.9.9"}}
             if method == "GET" and (

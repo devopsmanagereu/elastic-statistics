@@ -457,42 +457,54 @@ def get_optional_data_view(kibana_client, data_view_id: str) -> dict[str, Any] |
         ) from error
 
 
-def ensure_no_conflicting_data_view(kibana_client, index_name: str) -> bool:
-    """Return whether no other data view owns the requested title."""
-    LOGGER.debug("Running ensure_no_conflicting_data_view")
+def matching_data_views(kibana_client, index_name: str) -> list[dict[str, Any]]:
+    """Find views whose title or display name could conflict with creation."""
     response = kibana_client.request_json("GET", "/api/data_views")
     data_views = response.get("data_view", response.get("data_views", []))
     if not isinstance(data_views, list):
         raise ConfigurationError("Kibana returned an invalid data-view list response.")
 
-    conflicting_ids = [
-        str(data_view.get("id", "unknown"))
+    return [
+        data_view
         for data_view in data_views
         if data_view.get("name") == index_name or data_view.get("title") == index_name
     ]
-    if conflicting_ids:
-        LOGGER.warning(
-            "Data view already exists and it is different from current version: %s",
-            index_name,
-        )
-        LOGGER.debug("Conflicting data-view IDs for %s: %s", index_name, conflicting_ids)
-        return False
-    return True
 
 
 def create_data_view(
     kibana_client, data_view_id: str, index_name: str, *, existing_only: bool = False
-) -> bool:
-    """Synchronize managed fields and return whether the requested view is available."""
+) -> str | None:
+    """Return the usable view ID, leaving views owned by other users unchanged."""
     LOGGER.debug("Running create_data_view")
     desired_data_view = expected_data_view(data_view_id, index_name)
     existing_data_view = get_optional_data_view(kibana_client, data_view_id)
-    path = f"/api/data_views/data_view/{data_view_id}"
     if existing_data_view is None:
-        if existing_only or not ensure_no_conflicting_data_view(kibana_client, index_name):
-            return False
-        kibana_client.request_json("POST", "/api/data_views/data_view", {"data_view": desired_data_view})
-        LOGGER.info("Created Kibana data view %s", index_name)
+        if existing_only:
+            return None
+        matches = matching_data_views(kibana_client, index_name)
+        if matches:
+            compatible = [
+                view["id"] for view in matches
+                if view.get("id") and view.get("title") == index_name
+                and view.get("timeFieldName") == desired_data_view["timeFieldName"]
+            ]
+            if len(compatible) == 1:
+                LOGGER.info("Reusing Kibana data view %s for %s", compatible[0], index_name)
+                return compatible[0]
+            LOGGER.warning(
+                "Cannot select a unique data view for %s with time field @timestamp. "
+                "Conflicting IDs: %s", index_name, [view.get("id") for view in matches],
+            )
+            return None
+        response = kibana_client.request_json(
+            "POST", "/api/data_views/data_view", {"data_view": desired_data_view}
+        )
+        created = response.get("data_view") or get_optional_data_view(kibana_client, data_view_id)
+        if not created or not created.get("id"):
+            LOGGER.warning("Kibana did not confirm creation of data view %s.", data_view_id)
+            return None
+        data_view_id = created["id"]
+        LOGGER.info("Created Kibana data view %s for %s", data_view_id, index_name)
     else:
         formats = desired_data_view.pop("fieldFormats")
         differences = configuration_differences(desired_data_view, existing_data_view)
@@ -506,7 +518,7 @@ def create_data_view(
                 data_view_id,
                 "; ".join(differences),
             )
-            return False
+            return None
         current = existing_data_view.get("fieldFormats", {})
         obsolete = (
             (*LEGACY_SIZE_FIELDS, *REMOVED_TIMESTAMP_FIELDS)
@@ -515,16 +527,19 @@ def create_data_view(
         updated = {key: value for key, value in current.items() if key not in obsolete}
         updated.update(formats)
         if current != updated:
-            kibana_client.request_json("POST", path, {"data_view": {"fieldFormats": updated}})
+            kibana_client.request_json(
+                "POST", f"/api/data_views/data_view/{data_view_id}",
+                {"data_view": {"fieldFormats": updated}},
+            )
 
-    if data_view_id == INDICES_DATA_VIEW_ID:
+    if desired_data_view["id"] == INDICES_DATA_VIEW_ID:
         attrs = (existing_data_view or {}).get("fieldAttrs", {}).get("time_range", {})
         if attrs.get("customDescription") != TIME_RANGE_DESCRIPTION:
             kibana_client.request_json(
-                "POST", f"{path}/fields",
+                "POST", f"/api/data_views/data_view/{data_view_id}/fields",
                 {"fields": {"time_range": {"customDescription": TIME_RANGE_DESCRIPTION}}},
             )
-    return True
+    return data_view_id
 
 
 def get_asset_path(asset_name: str) -> Path:
@@ -610,11 +625,26 @@ def import_saved_object_asset(
     *,
     overwrite_assets: bool = False,
     asset_label: str = "Kibana asset",
+    data_view_ids: Mapping[str, str | None] | None = None,
 ) -> None:
     """Import one asset archive and replace conflicts only when explicitly enabled."""
     LOGGER.debug("Running import_saved_object_asset")
-    dashboard = load_dashboard_asset(asset_name)
     expected_saved_objects = parse_dashboard_asset(asset_name)
+    # Use the same resolved references for comparison and for the import payload.
+    for saved_object in expected_saved_objects:
+        for reference in saved_object.get("references", []):
+            if reference["type"] != "index-pattern" or not data_view_ids:
+                continue
+            view_id = reference["id"]
+            resolved_id = data_view_ids.get(view_id, view_id)
+            if not resolved_id:
+                LOGGER.warning("Skipping %s because data view %s is unavailable.", asset_name, view_id)
+                return
+            reference["id"] = resolved_id
+    dashboard = b"".join(
+        (json.dumps(obj, separators=(",", ":"), ensure_ascii=False) + "\n").encode("utf-8")
+        for obj in expected_saved_objects
+    )
 
     existing_saved_objects = [
         get_optional_saved_object(
@@ -673,6 +703,7 @@ def import_dashboard_asset(
     asset_name: str,
     *,
     overwrite_assets: bool = False,
+    data_view_ids: Mapping[str, str | None] | None = None,
 ) -> None:
     """Import one dashboard archive and replace conflicts only when explicitly enabled."""
     LOGGER.debug("Running import_dashboard_asset")
@@ -691,6 +722,7 @@ def import_dashboard_asset(
         asset_name,
         overwrite_assets=overwrite_assets,
         asset_label="Dashboard",
+        data_view_ids=data_view_ids,
     )
 
 
@@ -880,36 +912,47 @@ def setup_kibana(_es_client, config) -> None:
 
     backup_existing_assets(kibana_client, config)
 
-    create_data_view(
+    primary_view = create_data_view(
         kibana_client,
         INDICES_DATA_VIEW_ID,
         config["indices_statistics_index_name"],
     )
+    hourly_view = None
+    if config["log_hourly"]:
+        hourly_view = create_data_view(
+            kibana_client, HOURLY_DATA_VIEW_ID, config["indices_statistics_hourly_index_name"]
+        )
+    data_view_ids = {INDICES_DATA_VIEW_ID: primary_view, HOURLY_DATA_VIEW_ID: hourly_view}
+    overwrite = bool(config.get("overwrite_assets", False))
     for asset_name in get_managed_asset_names():
         if asset_name.startswith(f"{DASHBOARD_ASSET_DIRECTORY}/"):
             continue
         import_saved_object_asset(
             kibana_client,
             asset_name,
-            overwrite_assets=bool(config.get("overwrite_assets", False)),
+            overwrite_assets=overwrite,
+            data_view_ids=data_view_ids,
         )
 
-    import_dashboard_asset(
-        kibana_client,
-        TOP_ALIASES_DASHBOARD_ID,
-        TOP_ALIASES_DASHBOARD_ASSET,
-        overwrite_assets=bool(config.get("overwrite_assets", False)),
-    )
+    if primary_view:
+        import_dashboard_asset(
+            kibana_client,
+            TOP_ALIASES_DASHBOARD_ID,
+            TOP_ALIASES_DASHBOARD_ASSET,
+            overwrite_assets=overwrite,
+            data_view_ids=data_view_ids,
+        )
+    else:
+        LOGGER.warning("Skipping %s because its data view is unavailable.", TOP_ALIASES_DASHBOARD_ASSET)
 
-    if config["log_hourly"] and create_data_view(
-        kibana_client, HOURLY_DATA_VIEW_ID, config["indices_statistics_hourly_index_name"]
-    ):
+    if hourly_view:
         upgrade_hourly_dashboard(kibana_client)
         import_dashboard_asset(
             kibana_client,
             HOURLY_DOCUMENTS_DASHBOARD_ID,
             HOURLY_DOCUMENTS_DASHBOARD_ASSET,
-            overwrite_assets=bool(config.get("overwrite_assets", False)),
+            overwrite_assets=overwrite,
+            data_view_ids=data_view_ids,
         )
 
 
