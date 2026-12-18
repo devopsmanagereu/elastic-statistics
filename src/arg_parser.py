@@ -7,15 +7,18 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 import os
 from pathlib import Path
+import re
 from typing import Any
 
 from dotenv import load_dotenv
 
+from action_registry import COMPARE_S3_MODULE
 from action_registry import DATA_ANALYTICS_MODULE
 from action_registry import MIGRATE_MODULE
 from action_registry import MODULES
 from action_registry import SNAPSHOT_REPOSITORY_ANALYTICS_METHODS
 from action_registry import SNAPSHOT_STATISTICS_MODULE
+from action_registry import VERIFY_SNAPSHOTS_MODULE
 from common import ConfigurationError
 from common import LOG_LEVELS
 from common import normalize_http_host
@@ -136,6 +139,48 @@ def validate_migration_index(name: str) -> None:
         raise ConfigurationError(f"Expected a single index or alias, received {name!r}.")
 
 
+def validate_snapshot_parameters(module: str, repositories: Sequence[str], percent: str | None) -> None:
+    """Keep snapshot reports limited to literal repository names and decimal percentages."""
+    if any(not name or name == "_all" or any(c in name for c in ",*?[]") for name in repositories):
+        raise ConfigurationError(f"{module} requires literal repository names.")
+    if percent is not None and not re.fullmatch(r"[0-9]+(?:[.,][0-9]+)?", percent):
+        raise ConfigurationError(f"{module} requires a non-negative percentage, e.g. 0,1.")
+
+
+def parse_snapshot_reports(module: str, value: str) -> list[str]:
+    """Keep requested tables in order and reject unknown or repeated names."""
+    reports = [report.strip() for report in value.split(",")]
+    if len(set(reports)) != len(reports) or not set(reports) <= {"left", "inner", "right"}:
+        raise ConfigurationError(f"Select each {module} report at most once from left, inner, right.")
+    return reports
+
+
+def parse_verify_snapshots(expression: str) -> tuple[str, ...]:
+    """Keep the repository list separate from the decimal comma in the tolerance."""
+    parts = expression.split(";")
+    if len(parts) not in (2, 3):
+        raise ConfigurationError("Expected verify_snapshots[left,inner,right;repo1,repo2;0,1].")
+    repositories = list(dict.fromkeys(name.strip() for name in parts[-2].split(",")))
+    percent = parts[-1].strip()
+    validate_snapshot_parameters(VERIFY_SNAPSHOTS_MODULE, repositories, percent)
+    if len(parts) == 3:
+        reports = parse_snapshot_reports(VERIFY_SNAPSHOTS_MODULE, parts[0])
+        return ",".join(reports), ",".join(repositories), percent
+    return ",".join(repositories), percent
+
+
+def parse_compare_s3(expression: str) -> tuple[str, ...]:
+    """Validate report choices, two repository names and the optional tolerance."""
+    parts = tuple(part.strip() for part in expression.split(";"))
+    if len(parts) not in (3, 4):
+        raise ConfigurationError("Expected compare_s3[<reports>;<repo1>;<repo2>[;<percent>]].")
+    reports = parse_snapshot_reports(COMPARE_S3_MODULE, parts[0])
+    if "inner" in reports and len(parts) != 4:
+        raise ConfigurationError("compare_s3 requires a percentage when inner is selected.")
+    validate_snapshot_parameters(COMPARE_S3_MODULE, parts[1:3], parts[3] if len(parts) == 4 else None)
+    return (",".join(reports), *parts[1:])
+
+
 def parse_modules(value: str | Sequence[str]) -> dict[str, tuple[str, ...] | None]:
     """Parse ``MODULES`` into ordered module names and optional method selections."""
     LOGGER.debug("Running parse_modules")
@@ -177,6 +222,12 @@ def parse_modules(value: str | Sequence[str]) -> dict[str, tuple[str, ...] | Non
             raise ConfigurationError(f"Unsupported module: {module_name}.")
         if module_name in modules:
             raise ConfigurationError(f"MODULES defines {module_name!r} more than once.")
+        if module_name == COMPARE_S3_MODULE:
+            modules[module_name] = parse_compare_s3(method_expression[:-1])
+            continue
+        if module_name == VERIFY_SNAPSHOTS_MODULE:
+            modules[module_name] = parse_verify_snapshots(method_expression[:-1])
+            continue
         if module_name == MIGRATE_MODULE:
             parts = tuple(part.strip() for part in method_expression[:-1].split(";"))
             if len(definitions) == 1 and parts in (("deleted",), ("docs_count_zero",)):
@@ -272,7 +323,9 @@ class ArgParser:
         environment_variable="MODULES",
         flags=("-m", "--modules"),
         help_text=(
-            "Comma-separated modules or one migration: migrate[deleted], "
+            "Comma-separated modules including verify_snapshots[left,inner,right;repo1,repo2;0,1] and "
+            "compare_s3[left,inner,right;repo1;repo2;0,1] (percentage required for inner) "
+            "or one migration: migrate[deleted], "
             "migrate[docs_count_zero], migrate[indices;<old_index>;<new_index>]."
         ),
         default="indices_statistics",

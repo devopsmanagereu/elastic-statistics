@@ -1,9 +1,9 @@
 [project]
 name = "elastic-statistics"
-version = "0.24.0"
+version = "0.25.0"
 description = "Elastic indices a snapshot stastics for better cluster operation"
 readme = "README.md"
-requires-python = ">=3.15"
+requires-python = ">=3.12"
 dependencies = [
     "datetime>=6.0",
     "dotenv>=0.9.9",

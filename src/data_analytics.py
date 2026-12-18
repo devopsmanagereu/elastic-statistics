@@ -17,6 +17,7 @@ from common import (
     index_document,
     is_name_selected,
     parse_name_patterns,
+    print_table,
     run_statistics_script,
 )
 
@@ -116,24 +117,8 @@ def run_check_snapshots(es, config):
         ),
     )
     for title, headers, rows in tables:
-        if not rows:
-            rows = [("(none)",) + ("",) * (len(headers) - 1)]
-        widths = [
-            max(len(header), *(len(row[column]) for row in rows))
-            for column, header in enumerate(headers)
-        ]
-        border = "+-" + "-+-".join("-" * width for width in widths) + "-+"
         print(title)
-        print(border)
-        print("| " + " | ".join(
-            f"{header:<{width}}" for header, width in zip(headers, widths)
-        ) + " |")
-        print(border)
-        for row in rows:
-            print("| " + " | ".join(
-                f"{value:<{width}}" for value, width in zip(row, widths)
-            ) + " |")
-        print(border)
+        print_table(headers, rows)
         print()
 
 

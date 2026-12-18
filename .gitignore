@@ -8,6 +8,7 @@ wheels/
 
 # Virtual environments
 .venv
+.venv-pip/
 tests/e2e_tests/.created_resources.json
 tests/e2e_tests/certs/
 tests/e2e_tests/minio.license

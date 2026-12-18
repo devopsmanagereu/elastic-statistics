@@ -234,7 +234,8 @@ class IndexStatistics(BaseStatistics):
     def to_document(self) -> dict[str, Any]:
         """Convert this instance to a document ready for Elasticsearch indexing."""
         LOGGER.debug("Running IndexStatistics.to_document")
-        document = super().to_document()
+        # Python 3.12 needs explicit super arguments for a dataclass with slots.
+        document = super(IndexStatistics, self).to_document()
         document["docs_per_hour"] = round(self.docs_per_hour, 1)
         document.update(document.pop("index_metadata", {}))
         document["alias"] = document.pop("aliases", [])

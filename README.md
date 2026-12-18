@@ -40,10 +40,30 @@ standalone scenarios keep sharing the registry within the same cluster.
 
 ## Running on localhost
 
-Use Python 3.15 and uv. uv reads `.python-version` and installs the project dependencies.
+The project supports Python 3.12 and later. By default, uv reads `.python-version`
 
 ```bash
 uv run python src/indices_statistics.py
+```
+
+### Optional installation with pip
+
+The default workflow uses uv. On a server with Python 3.12 or later and pip, run
+these commands from the repository root to install the runtime dependencies
+in a separate virtual environment and check the CLI.
+
+```bash
+python3.12 -m venv .venv-pip
+.venv-pip/bin/python -m pip install -r requirements.txt
+.venv-pip/bin/python src/entrypoint.py --help
+```
+
+Use `.venv-pip/bin/python` in place of `uv run python` in the examples below.
+The file excludes the test group. After updating runtime dependencies in
+`uv.lock`, regenerate it with
+
+```bash
+uv export --locked --no-default-groups --no-emit-project --output-file requirements.txt
 ```
 
 ## Build
@@ -319,8 +339,9 @@ comma-separated wildcard patterns to exclude. `MODULES` defaults to
 `indices_statistics`. A module without brackets runs its default method. A
 module with brackets runs only the listed methods, for example
 `data_analytics[ps]`. Elasticsearch credentials are always required.
-`S3_REPOSITORY_NAME` is required only when a selected module method needs
-snapshots. Specify multiple repositories as a comma-separated list.
+`snapshot_statistics` and `data_analytics[ps]` take their repositories from
+`S3_REPOSITORY_NAME`. Specify multiple repositories as a comma-separated list.
+`compare_s3` and `verify_snapshots` take repository names directly from their selectors.
 
 ```bash
 # Equivalent .env settings
@@ -368,6 +389,107 @@ uv run python src/indices_statistics.py --host https://localhost --port 9200 \
   --indices 'logs-*' --modules 'indices_statistics,data_analytics[ps]' \
   --s3-repository-name repository-name
 ```
+
+## Compare snapshot sizes
+
+Choose one to three reports in the first parameter. Each repository is read
+once and tables are printed in the requested order, sorted by snapshot name.
+
+| Report | Snapshots | Values |
+|---|---|---|
+| `left` | Names found only in the first repository | Name and size in bytes |
+| `inner` | Names found in both repositories | Name, both sizes and the signed difference in bytes |
+| `right` | Names found only in the second repository | Name and size in bytes |
+
+Include a percentage as the fourth parameter whenever you select `inner`.
+It is optional for `left`, `right` and `left,right`.
+
+```bash
+uv run python src/entrypoint.py 'compare_s3[left,inner,right;primary;archive;0,1]'
+uv run python src/entrypoint.py 'compare_s3[left,right;primary;archive]'
+uv run python src/entrypoint.py 'compare_s3[inner;primary;archive;0,1]'
+```
+
+To collect snapshot statistics first, set these values in `.env` and run
+`uv run python src/entrypoint.py`. The comparison starts after the collection
+process exits successfully.
+
+```dotenv
+S3_REPOSITORY_NAME=primary,archive
+MODULES=snapshot_statistics,compare_s3[left,inner,right;primary;archive;0,1]
+```
+
+All names count when checking whether a snapshot is unique, including snapshots
+still in progress. Reports show only complete, successful snapshots with no
+failed or missing shards. For `inner`, both snapshots must qualify. Each size
+comes from `index_details[<snapshot name>].size_in_bytes`. A missing or invalid
+size produces a warning and the row is skipped.
+
+Each table shows the total number of snapshots displayed. The `inner` summary
+also shows how many pairs fall within and outside the tolerance. Each pair
+counts once. Empty tables report zero.
+
+The percentage accepts a decimal comma or point. The `inner` difference is the
+first size minus the second in bytes. A check mark means the absolute difference
+is at most the specified percentage of the first size. If the first size is zero,
+only a second size of zero passes.
+
+| Snapshot | primary.size_in_bytes | archive.size_in_bytes | difference [0,1 %] |
+|---|---:|---:|---:|
+| logs-000001 | 1000 | 1001 | -1 ✓ |
+| logs-000002 | 1000 | 998 | 2 ✗ |
+
+## Verify index backups
+
+Choose one to three reports, one or more S3 snapshot repositories registered
+on the source Elasticsearch cluster and a percentage tolerance.
+
+| Report | Rows | Presence check |
+|---|---|---|
+| `left` | All selected indices | Does a snapshot with this name exist? |
+| `inner` | Snapshots with a matching selected index | Both names exist |
+| `right` | All snapshots in the repository | Does an index with this name exist in the cluster? |
+
+```bash
+uv run python src/entrypoint.py 'verify_snapshots[left,inner,right;repo1,repo2,repoX;0,1]'
+uv run python src/entrypoint.py 'verify_snapshots[inner;repo1;0,1]'
+```
+
+The same selector works in `.env`.
+
+```dotenv
+MODULES=verify_snapshots[left,right;repo1,repo2,repoX;0,1]
+```
+
+The command reads `pri.store.size` in bytes from `_cat/indices` once and fetches
+each repository once. For each repository it prints the selected tables in
+the requested order, with rows sorted by name. The original selector
+`verify_snapshots[repo1,repo2;0,1]` keeps the compact four-column `left` report.
+
+`left` and `inner` respect `INDICES` and `IGNORED_INDICES`. The `right` report
+checks all indices visible to the Elasticsearch account, including those
+excluded by these filters. The presence column uses the name alone. A failed
+snapshot therefore shows `yes` under `Snapshot exists` and `FAILED ✗` in the
+result. Size comparisons require a successful snapshot with a value for
+`index_details[<index name>].size_in_bytes`.
+
+The difference is the primary store size minus the snapshot index size.
+For `0,1` or `0.1`, a difference of up to 0.1% of the primary size passes.
+When the primary size is zero, only zero bytes pass.
+
+| Index | Snapshot exists | pri.store.size (bytes) | snapshot.size_in_bytes | difference [0,1 %] |
+|---|---|---:|---:|---:|
+| logs-000001 | yes | 1000 | 999 | 1 ✓ |
+| logs-000002 | yes | 1000 | 1002 | -2 ✗ |
+| logs-000003 | no | 1000 | - | MISSING ✗ |
+
+Per-repository and overall totals count each measured index and repository
+pair once across all selected tables. Missing snapshots, missing indices
+(for `right`), unsuccessful snapshots and unavailable sizes
+have separate counts. The **Snapshots in multiple repositories** table appears
+when a successful snapshot name occurs in at least two repositories, including
+names with no current index. This report checks names, status and size only.
+It does not perform a restore test.
 
 ## Shared runtime
 

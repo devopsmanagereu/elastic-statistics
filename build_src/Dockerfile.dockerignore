@@ -4,6 +4,7 @@ tests/
 .git/
 .idea/
 .venv/
+.venv-pip/
 __pycache__/
 *.py[cod]
 build/

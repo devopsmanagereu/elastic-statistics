@@ -625,6 +625,29 @@ def ensure_index_exists(es_client, index_name: str) -> bool:
     return False
 
 
+def print_table(headers: Sequence[str], rows: Sequence[Sequence[str]]) -> None:
+    """Print an aligned report, including a placeholder for an empty result."""
+    if not rows:
+        rows = [("(none)",) + ("",) * (len(headers) - 1)]
+    widths = [
+        max(len(header), max(len(row[column]) for row in rows))
+        for column, header in enumerate(headers)
+    ]
+    border = "+-" + "-+-".join("-" * width for width in widths) + "-+"
+
+    def print_row(values):
+        print("| " + " | ".join(
+            value.ljust(width) for value, width in zip(values, widths)
+        ) + " |")
+
+    print(border)
+    print_row(headers)
+    print(border)
+    for row in rows:
+        print_row(row)
+    print(border)
+
+
 def format_collection_for_report(collection):
     """Format index names from an Elasticsearch response or hit collection as lines."""
     LOGGER.debug("Running format_collection_for_report")
