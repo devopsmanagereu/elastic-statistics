@@ -28,6 +28,9 @@ TOP_ALIASES_DASHBOARD_ASSET = "dashboard/top_aliases_dashboard.ndjson"
 HOURLY_DOCUMENTS_DASHBOARD_ASSET = "dashboard/hourly_index_documents_dashboard.ndjson"
 INDICES_DATA_VIEW_ID = "elastic-statistics-indices-data-view"
 HOURLY_DATA_VIEW_ID = "elastic-statistics-hourly-data-view"
+REINDEX_DATA_VIEW_ID = "elastic-statistics-reindex-data-view"
+REINDEX_DASHBOARD_ID = "elastic-statistics-reindex"
+REINDEX_DASHBOARD_ASSET = "dashboard/reindex_statistics.ndjson"
 TOP_ALIASES_DASHBOARD_ID = "elastic-statistics-top-aliases"
 HOURLY_DOCUMENTS_DASHBOARD_ID = "elastic-statistics-hourly-index-documents"
 HOURLY_SIZE_VISUALIZATION_ID = "elastic-statistics-hourly-index-size-line"
@@ -64,6 +67,7 @@ HOURLY_INDICES_STATISTICS_MAPPINGS = load_index_mapping_asset(
 )
 SNAPSHOT_STATISTICS_MAPPINGS = load_index_mapping_asset("snapshot_statistics.json")
 RUN_LOG_MAPPINGS = load_index_mapping_asset("indices_statistics_log.json")
+REINDEX_MAPPINGS = load_index_mapping_asset("reindex_statistics.json")
 
 
 def configuration_differences(
@@ -415,6 +419,8 @@ def setup_elasticsearch(es_client, config) -> None:
     if config["log_hourly"]:
         create_hourly_indices_statistics_index(statistics_es_client, config, replicas=replicas)
     create_snapshot_statistics_index(statistics_es_client, config, replicas=replicas)
+    if history := config.get("reindex_statistics_index_name"):
+        create_or_validate_index(statistics_es_client, history, REINDEX_MAPPINGS, replicas=replicas)
 
 
 def expected_data_view(data_view_id: str, index_name: str) -> dict[str, Any]:
@@ -422,6 +428,16 @@ def expected_data_view(data_view_id: str, index_name: str) -> dict[str, Any]:
     LOGGER.debug("Running expected_data_view")
     sizes = LEGACY_SIZE_FIELDS if data_view_id == INDICES_DATA_VIEW_ID else LEGACY_HOURLY_SIZE_FIELDS
     formats = {field: {"id": "bytes"} for field, _ in sizes.values()}
+    if data_view_id == REINDEX_DATA_VIEW_ID:
+        formats = {
+            "source_size_in_bytes": {"id": "bytes"},
+            "target_size_in_bytes": {"id": "bytes"},
+            "saved_bytes": {"id": "bytes"},
+            "duration_seconds": {
+                "id": "duration", "params": {"inputFormat": "seconds", "outputFormat": "humanize"},
+            },
+            "progress_ratio": {"id": "percent", "params": {"pattern": "0.0%"}},
+        }
     if data_view_id == INDICES_DATA_VIEW_ID:
         formats["time_range"] = {
             "id": "duration",
@@ -522,7 +538,8 @@ def create_data_view(
         current = existing_data_view.get("fieldFormats", {})
         obsolete = (
             (*LEGACY_SIZE_FIELDS, *REMOVED_TIMESTAMP_FIELDS)
-            if data_view_id == INDICES_DATA_VIEW_ID else LEGACY_HOURLY_SIZE_FIELDS
+            if data_view_id == INDICES_DATA_VIEW_ID else
+            LEGACY_HOURLY_SIZE_FIELDS if data_view_id == HOURLY_DATA_VIEW_ID else ()
         )
         updated = {key: value for key, value in current.items() if key not in obsolete}
         updated.update(formats)
@@ -619,6 +636,23 @@ def get_optional_saved_object(kibana_client, object_type: str, object_id: str):
         raise
 
 
+def saved_object_configuration(saved_object):
+    """Compare dashboard references with or without Kibana's panel namespace."""
+    attributes = saved_object.get("attributes", {})
+    references = saved_object.get("references", [])
+    if saved_object.get("type") == "dashboard" and attributes.get("panelsJSON"):
+        panels = json.loads(attributes["panelsJSON"])
+        names = {
+            f"{panel['panelIndex']}:{panel['panelRefName']}": panel["panelRefName"]
+            for panel in panels if "panelIndex" in panel and "panelRefName" in panel
+        }
+        references = [
+            {**ref, "name": names[ref["name"]]} if ref.get("name") in names else ref
+            for ref in references
+        ]
+    return {"attributes": attributes, "references": references}
+
+
 def import_saved_object_asset(
     kibana_client,
     asset_name: str,
@@ -671,12 +705,9 @@ def import_saved_object_asset(
     for expected_saved_object, existing_saved_object in zip(
         expected_saved_objects, existing_saved_objects, strict=True
     ):
-        expected_configuration = {
-            "attributes": expected_saved_object.get("attributes", {}),
-            "references": expected_saved_object.get("references", []),
-        }
         differences = configuration_differences(
-            expected_configuration, existing_saved_object
+            saved_object_configuration(expected_saved_object),
+            saved_object_configuration(existing_saved_object),
         )
         if differences:
             if overwrite_assets:
@@ -761,7 +792,7 @@ def backup_existing_assets(kibana_client, config: Mapping[str, Any]) -> Path | N
         return None
 
     data_views = []
-    for data_view_id in (INDICES_DATA_VIEW_ID, HOURLY_DATA_VIEW_ID):
+    for data_view_id in (INDICES_DATA_VIEW_ID, HOURLY_DATA_VIEW_ID, REINDEX_DATA_VIEW_ID):
         data_view = get_optional_data_view(kibana_client, data_view_id)
         if data_view is not None:
             data_views.append(data_view)
@@ -816,7 +847,7 @@ def delete_managed_assets(kibana_client) -> None:
             raise
         LOGGER.info("Deleted Kibana saved object %s/%s", object_type, object_id)
 
-    for data_view_id in (INDICES_DATA_VIEW_ID, HOURLY_DATA_VIEW_ID):
+    for data_view_id in (INDICES_DATA_VIEW_ID, HOURLY_DATA_VIEW_ID, REINDEX_DATA_VIEW_ID):
         try:
             kibana_client.request_json(
                 "DELETE", f"/api/data_views/data_view/{data_view_id}"
@@ -842,6 +873,8 @@ def get_managed_index_names(config: Mapping[str, Any]) -> tuple[str, ...]:
     ]
     if log_index_name := config.get("indices_statistics_log"):
         index_names.append(str(log_index_name))
+    if history := config.get("reindex_statistics_index_name"):
+        index_names.append(history)
     return tuple(dict.fromkeys(index_names))
 
 
@@ -923,6 +956,10 @@ def setup_kibana(_es_client, config) -> None:
             kibana_client, HOURLY_DATA_VIEW_ID, config["indices_statistics_hourly_index_name"]
         )
     data_view_ids = {INDICES_DATA_VIEW_ID: primary_view, HOURLY_DATA_VIEW_ID: hourly_view}
+    if history := config.get("reindex_statistics_index_name"):
+        data_view_ids[REINDEX_DATA_VIEW_ID] = create_data_view(
+            kibana_client, REINDEX_DATA_VIEW_ID, history
+        )
     overwrite = bool(config.get("overwrite_assets", False))
     for asset_name in get_managed_asset_names():
         if asset_name.startswith(f"{DASHBOARD_ASSET_DIRECTORY}/"):
@@ -953,6 +990,12 @@ def setup_kibana(_es_client, config) -> None:
             HOURLY_DOCUMENTS_DASHBOARD_ASSET,
             overwrite_assets=overwrite,
             data_view_ids=data_view_ids,
+        )
+
+    if data_view_ids.get(REINDEX_DATA_VIEW_ID):
+        import_dashboard_asset(
+            kibana_client, REINDEX_DASHBOARD_ID, REINDEX_DASHBOARD_ASSET,
+            overwrite_assets=overwrite, data_view_ids=data_view_ids,
         )
 
 

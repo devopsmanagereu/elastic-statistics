@@ -13,6 +13,7 @@ from common import STATISTICS_CLIENT_CONFIG_KEY
 from setup import (
     HOURLY_INDICES_STATISTICS_MAPPINGS,
     HOURLY_DATA_VIEW_ID,
+    REINDEX_DATA_VIEW_ID,
     INDICES_STATISTICS_MAPPINGS,
     INDICES_DATA_VIEW_ID,
     TOP_ALIASES_DASHBOARD_ID,
@@ -638,6 +639,7 @@ def test_setup_reads_storage_cluster_once_for_all_indices(log_hourly, nodes, rep
         "indices_statistics_index_name": "primary",
         "indices_statistics_hourly_index_name": "hourly",
         "snapshot_statistics_index_name": "snapshots",
+        "reindex_statistics_index_name": "reindex-history",
         "indices_statistics_log": "runs",
         "elastic_statistics_log_ilm_policy": {"policy": {"phases": {"hot": {"actions": {}}}}},
     })
@@ -647,15 +649,15 @@ def test_setup_reads_storage_cluster_once_for_all_indices(log_hourly, nodes, rep
     expected = ["runs-000001", "primary"]
     if log_hourly:
         expected.append("hourly")
-    expected.append("snapshots")
+    expected.extend(["snapshots", "reindex-history"])
     created = storage.indices.create.call_args_list
     assert [c.kwargs["index"] for c in created] == expected
     assert all(c.kwargs["settings"]["number_of_replicas"] == replicas for c in created)
 
 
 @pytest.mark.unit
-def test_setup_kibana_creates_data_views_and_imports_both_dashboard_assets(monkeypatch):
-    """Verify Kibana setup uses the configured names and both bundled assets."""
+def test_setup_kibana_creates_data_views_and_imports_dashboard_assets(monkeypatch):
+    """Verify Kibana setup uses the configured names and bundled assets."""
     calls = []
 
     class KibanaClient:
@@ -689,6 +691,7 @@ def test_setup_kibana_creates_data_views_and_imports_both_dashboard_assets(monke
         {
             "indices_statistics_index_name": "custom-statistics",
             "indices_statistics_hourly_index_name": "custom-hourly",
+            "reindex_statistics_index_name": "custom-reindex",
             "log_hourly": True,
         },
     )
@@ -700,11 +703,17 @@ def test_setup_kibana_creates_data_views_and_imports_both_dashboard_assets(monke
     assert [call[3]["data_view"] for call in data_view_creations] == [
         expected_data_view(INDICES_DATA_VIEW_ID, "custom-statistics"),
         expected_data_view(HOURLY_DATA_VIEW_ID, "custom-hourly"),
+        expected_data_view(REINDEX_DATA_VIEW_ID, "custom-reindex"),
     ]
+    formats = data_view_creations[-1][3]["data_view"]["fieldFormats"]
+    assert formats["progress_ratio"]["id"] == "percent"
+    assert formats["target_size_in_bytes"]["id"] == "bytes"
+    assert formats["duration_seconds"]["params"]["inputFormat"] == "seconds"
     imported_assets = [call for call in calls if call[0] == "import"]
     assert [call[1] for call in imported_assets] == [
         "dashboard/top_aliases_dashboard.ndjson",
         "dashboard/hourly_index_documents_dashboard.ndjson",
+        "dashboard/reindex_statistics.ndjson",
     ]
     assert b"elastic-statistics-top-aliases" in imported_assets[0][2]
     assert b"elastic-statistics-hourly-index-documents" in imported_assets[1][2]
@@ -1254,6 +1263,7 @@ def test_delete_all_assets_removes_only_managed_objects_data_views_and_indices(
             "indices_statistics_hourly_index_name": "statistics-hourly",
             "snapshot_statistics_index_name": "snapshots",
             "indices_statistics_log": "statistics-run-log",
+            "reindex_statistics_index_name": "reindex-history",
         },
     )
 
@@ -1263,12 +1273,14 @@ def test_delete_all_assets_removes_only_managed_objects_data_views_and_indices(
         ("DELETE", "/api/saved_objects/visualization/managed-visualization", None),
         ("DELETE", f"/api/data_views/data_view/{INDICES_DATA_VIEW_ID}", None),
         ("DELETE", f"/api/data_views/data_view/{HOURLY_DATA_VIEW_ID}", None),
+        ("DELETE", f"/api/data_views/data_view/{REINDEX_DATA_VIEW_ID}", None),
     ]
     assert deleted_indices == [
         "statistics",
         "statistics-hourly",
         "snapshots",
         "statistics-run-log",
+        "reindex-history",
     ]
 
 
@@ -1276,6 +1288,12 @@ def test_delete_all_assets_removes_only_managed_objects_data_views_and_indices(
 @pytest.mark.parametrize(
     ("asset_name", "dashboard_id", "data_view_id", "metric_fields"),
     (
+        (
+            "reindex_statistics.ndjson",
+            "elastic-statistics-reindex",
+            REINDEX_DATA_VIEW_ID,
+            {"docs_per_second", "progress_ratio", "duration_seconds", "saved_bytes"},
+        ),
         (
             "top_aliases_dashboard.ndjson",
             "elastic-statistics-top-aliases",
@@ -1320,9 +1338,23 @@ def test_dashboard_assets_contain_a_visualization_and_dashboard(
         aggregation["params"]["field"]
         for visualization in visualizations
         for aggregation in json.loads(visualization["attributes"]["visState"])["aggs"]
-        if aggregation["schema"] == "metric"
+        if aggregation["schema"] == "metric" and aggregation["type"] != "count"
     }
     assert metric_fields.issubset(fields)
+
+
+@pytest.mark.unit
+def test_dashboard_panel_namespaces_preserve_reference_checks():
+    dashboard = next(item for item in parse_dashboard_asset(setup_script.REINDEX_DASHBOARD_ASSET)
+                     if item["type"] == "dashboard")
+    existing = deepcopy(dashboard)
+    panels = json.loads(existing["attributes"]["panelsJSON"])
+    for panel, ref in zip(panels, existing["references"], strict=True):
+        ref["name"] = f"{panel['panelIndex']}:{ref['name']}"
+    expected = setup_script.saved_object_configuration(dashboard)
+    assert setup_script.saved_object_configuration(existing) == expected
+    existing["references"][0]["id"] = "different-visualization"
+    assert setup_script.saved_object_configuration(existing) != expected
 
 
 @pytest.mark.unit

@@ -115,6 +115,9 @@ When `LOG_HOURLY=true`, it also creates the hourly data view and imports
 The hourly dashboard displays both hourly document volume and
 `avg_log_size_in_bytes`: the primary index size divided by the index timestamp
 range in hours.
+Setup also installs the [Reindex statistics dashboard](assets/dashboard/reindex_statistics.ndjson)
+and a data view for `REINDEX_STATISTICS_INDEX_NAME`. The dashboard shows attempt
+states, document counts, progress, throughput, duration, storage savings and errors.
 
 If the managed data view ID is absent, setup can reuse an existing view with
 the exact configured index pattern and `@timestamp` as its time field. It
@@ -128,7 +131,8 @@ Kibana setup preserves an existing, different saved object by default. Set
 data-view definitions before setup; the export is written to
 `YYYYMMDDHHMMSS_backup_before_version_<application-version>`. Run
 `delete_all_assets` to remove all application-managed Kibana saved objects, data
-views, and Elasticsearch statistics indices (including `ELASTIC_STATISTICS_LOG`).
+views, and Elasticsearch statistics indices (including `ELASTIC_STATISTICS_LOG`
+and reindex task history). Finish or cancel active reindex tasks first.
 This destructive endpoint never writes a final run-log document, and, when
 configured, backs up Kibana assets before removal.
 Additional NDJSON archives added to `assets/search` and `assets/visualization`
@@ -136,7 +140,7 @@ are installed before dashboards and participate in the same overwrite, backup,
 and deletion rules.
 
 Elasticsearch mappings are versioned JSON assets in `assets/index`. Setup reads
-these assets when creating or validating the primary, hourly, snapshot, and
+these assets when creating or validating the primary, hourly, snapshot, reindex and
 optional run-log indices.
 
 Each time `setup` or `setup_elasticsearch` runs, it reads `number_of_nodes`
@@ -389,6 +393,81 @@ uv run python src/indices_statistics.py --host https://localhost --port 9200 \
   --indices 'logs-*' --modules 'indices_statistics,data_analytics[ps]' \
   --s3-repository-name repository-name
 ```
+
+## Reindex existing indices
+
+Use one `reindex[...]` action per invocation. Both ordinary indices and indices
+already restored from snapshots are eligible. The module copies each source
+to a new index on the same Elasticsearch cluster. It never restores snapshots
+or deletes source or destination indices.
+
+Set `INDICES` explicitly to concrete names or scoped patterns. Separate patterns
+with commas. `IGNORED_INDICES` takes precedence. An unrestricted `*` or `_all`
+is rejected. Preview a batch and review the destination names before copying.
+
+```bash
+export INDICES='logs-2025-*,archive-000001_restored'
+export IGNORED_INDICES='logs-2025-debug-*'
+uv run python src/entrypoint.py 'reindex[plan]'
+uv run python src/entrypoint.py 'reindex[run]'
+MODULES='reindex[status]' uv run python src/entrypoint.py
+```
+
+The same selection works with `--indices` and `--ignored-indices`. The default
+destination of `logs-2025-01` is `logs-2025-01_reindex`. Keep the same suffix
+and selection when resuming. Use a single scheduler per batch.
+
+| Action | Behavior |
+| --- | --- |
+| `plan` | Read-only preview with document counts, primary bytes, shard counts and skip reasons. |
+| `run` | Submit or resume tasks, wait for completion, verify and finalize each successful copy. |
+| `start` | Submit asynchronous tasks. Wait for free slots while the queue has more work, then return after the last submission. |
+| `status` | Refresh progress from Elasticsearch and list the latest attempt for each selected source. |
+| `verify` | Refresh both indices, check UUIDs, counts, task results and source sequence numbers, then report size changes. |
+| `finalize` | Verify again, restore the source refresh interval, set the requested replicas and check primary shard health. |
+| `cancel` | Cancel pending jobs and request cancellation of tracked running tasks. Check the result with `status`. |
+| `retry` | After a copy or verification failure or cancellation, use fresh destinations such as `logs-2025-01_retry_<id>_reindex`. Retry failed finalization in place. |
+| `aliases` | With `REINDEX_COPY_ALIASES=true`, recheck completed copies and move aliases atomically per index, preserving filters and routing. |
+
+After `start`, use `run` to finish the batch or use `status`, `verify` and
+`finalize` separately. Until finalization, the target has zero replicas and
+uses the temporary refresh interval. Only `aliases` switches aliases.
+
+The plan excludes managed statistics index names and names ending in the target
+suffix. It skips existing destinations, write indices by default, disabled
+`_source`, and templates that would apply aliases, ILM or an ingest pipeline.
+Free space on the selected tier is an estimate based on source primary bytes
+and desired replicas. Allow extra room for merges and allocation watermarks.
+Keep sources stable while copying and switching aliases. Verification checks
+counts and source changes without comparing every document's contents.
+
+The module stores one record per attempt on the statistics cluster in
+`REINDEX_STATISTICS_INDEX_NAME` (default `reindex_statistics`). It creates the
+history index when needed. The cluster UUID, source name and suffix identify
+the latest attempt. Resumed jobs use their saved options. Interrupted or
+ambiguous submissions are never automatically resubmitted. Inspect the
+Elasticsearch reindex tasks and destination before choosing a new suffix.
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `REINDEX_SUFFIX` | `_reindex` | Destination suffix |
+| `REINDEX_NUMBER_OF_SHARDS` | `1` | Destination primary shards |
+| `REINDEX_NUMBER_OF_REPLICAS` | `0` | Replicas after finalization |
+| `REINDEX_SLICES` | `auto` | Slices per task |
+| `REINDEX_SOURCE_SIZE` | `5000` | Documents per source batch |
+| `REINDEX_REQUESTS_PER_SECOND` | `-1` | Per-task rate limit, unlimited by default |
+| `REINDEX_MAX_CONCURRENT` | `2` | Concurrent tasks per scheduler |
+| `REINDEX_TIER_PREFERENCE` | `data_hot` | Destination tier |
+| `REINDEX_REFRESH_INTERVAL` | `-1` | Refresh interval during copying |
+| `REINDEX_TOTAL_FIELDS_LIMIT` | `10000` | Mapping field limit |
+| `REINDEX_DYNAMIC` | `false` | Root mapping dynamic mode |
+| `REINDEX_COPY_ALIASES` | `false` | Permit the separate alias switch |
+| `REINDEX_COPY_LIFECYCLE` | `false` | Restore the source ILM policy during finalization |
+| `REINDEX_ALLOW_WRITE_INDEX` | `false` | Permit copying a write index |
+| `REINDEX_POLL_INTERVAL` | `10` | Seconds between task polls |
+| `REINDEX_STOP_ON_ERROR` | `true` | Stop submitting new tasks after a failure |
+
+Each option in the table has a CLI equivalent such as `--reindex-slices 32`.
 
 ## Compare snapshot sizes
 

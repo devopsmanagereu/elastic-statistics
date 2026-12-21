@@ -15,6 +15,7 @@ from dotenv import load_dotenv
 from action_registry import COMPARE_S3_MODULE
 from action_registry import DATA_ANALYTICS_MODULE
 from action_registry import MIGRATE_MODULE
+from action_registry import REINDEX_ACTIONS, REINDEX_MODULE
 from action_registry import MODULES
 from action_registry import SNAPSHOT_REPOSITORY_ANALYTICS_METHODS
 from action_registry import SNAPSHOT_STATISTICS_MODULE
@@ -131,12 +132,13 @@ def parse_ilm_policy(value: str) -> dict[str, Any] | None:
     return body
 
 
-def validate_migration_index(name: str) -> None:
+def validate_migration_index(name: str) -> str:
     """Keep migration targets and metadata lookups limited to literal names."""
     if not isinstance(name, str) or not name.strip() or name == "_all" or any(
         c in name for c in ",*?[]:<> "
     ):
         raise ConfigurationError(f"Expected a single index or alias, received {name!r}.")
+    return name
 
 
 def validate_snapshot_parameters(module: str, repositories: Sequence[str], percent: str | None) -> None:
@@ -222,6 +224,14 @@ def parse_modules(value: str | Sequence[str]) -> dict[str, tuple[str, ...] | Non
             raise ConfigurationError(f"Unsupported module: {module_name}.")
         if module_name in modules:
             raise ConfigurationError(f"MODULES defines {module_name!r} more than once.")
+        if module_name == REINDEX_MODULE:
+            action = method_expression[:-1].strip()
+            if len(definitions) != 1 or action not in REINDEX_ACTIONS:
+                raise ConfigurationError(
+                    f"Select reindex[<action>] on its own. Actions: {', '.join(REINDEX_ACTIONS)}."
+                )
+            modules[module_name] = (action,)
+            continue
         if module_name == COMPARE_S3_MODULE:
             modules[module_name] = parse_compare_s3(method_expression[:-1])
             continue
@@ -318,6 +328,7 @@ class ArgParser:
     SETUP_KIBANA = "setup_kibana"
     UPGRADES = "upgrades"
     MIGRATE = MIGRATE_MODULE
+    REINDEX = REINDEX_MODULE
     MODULES_FIELD = ConfigField(
         key="modules",
         environment_variable="MODULES",
@@ -325,13 +336,21 @@ class ArgParser:
         help_text=(
             "Comma-separated modules including verify_snapshots[left,inner,right;repo1,repo2;0,1] and "
             "compare_s3[left,inner,right;repo1;repo2;0,1] (percentage required for inner) "
-            "or one migration: migrate[deleted], "
+            "or a standalone reindex[plan], reindex[run] or migration: migrate[deleted], "
             "migrate[docs_count_zero], migrate[indices;<old_index>;<new_index>]."
         ),
         default="indices_statistics",
         converter=parse_modules,
     )
     RUNTIME_FIELDS = (
+        ConfigField(
+            key="reindex_statistics_index_name",
+            environment_variable="REINDEX_STATISTICS_INDEX_NAME",
+            flags=(),
+            help_text="Persistent reindex task history on the statistics cluster.",
+            default="reindex_statistics",
+            converter=validate_migration_index,
+        ),
         ConfigField(
             key="indices_statistics_index_name",
             environment_variable="INDICES_STATISTICS_INDEX_NAME",
@@ -537,24 +556,25 @@ class ArgParser:
         ),
     )
 
+    INDEX_SELECTION = ConfigField(
+        key="indices",
+        environment_variable="INDICES",
+        flags=("-i", "--indices", "--index"),
+        help_text="Comma-separated index patterns to process.",
+        default="*",
+        legacy_environment_variables=("INDEX",),
+        converter=parse_name_patterns,
+    )
+    INDEX_EXCLUSIONS = ConfigField(
+        key="ignored_indices",
+        environment_variable="IGNORED_INDICES",
+        flags=("--ignored-indices",),
+        help_text="Comma-separated index patterns to exclude.",
+        default=(),
+        converter=parse_name_patterns,
+    )
     INDICES_FIELDS = (
-        ConfigField(
-            key="indices",
-            environment_variable="INDICES",
-            flags=("-i", "--indices", "--index"),
-            help_text="Comma-separated index patterns to process.",
-            default="*",
-            legacy_environment_variables=("INDEX",),
-            converter=parse_name_patterns,
-        ),
-        ConfigField(
-            key="ignored_indices",
-            environment_variable="IGNORED_INDICES",
-            flags=("--ignored-indices",),
-            help_text="Comma-separated index patterns to exclude.",
-            default=(),
-            converter=parse_name_patterns,
-        ),
+        INDEX_SELECTION, INDEX_EXCLUSIONS,
         ConfigField(
             key="snapshots",
             environment_variable="SNAPSHOTS",
@@ -581,6 +601,35 @@ class ArgParser:
             required_description="a selected module method needs snapshots",
             converter=parse_repository_names,
         ),
+    )
+
+    REINDEX_FIELDS = tuple(
+        ConfigField(
+            key=f"reindex_{name}",
+            environment_variable=f"REINDEX_{name.upper()}",
+            flags=(f"--reindex-{name.replace('_', '-')}",),
+            help_text=description,
+            default=default,
+            converter=converter,
+        )
+        for name, default, converter, description in (
+            ("suffix", "_reindex", str, "Destination name suffix."),
+            ("number_of_shards", 1, int, "Primary shards in the destination."),
+            ("number_of_replicas", 0, int, "Destination replicas after verification."),
+            ("slices", "auto", str, "Parallel slices per task or auto."),
+            ("source_size", 5000, int, "Source batch size."),
+            ("requests_per_second", -1, float, "Reindex rate limit or -1."),
+            ("max_concurrent", 2, int, "Maximum simultaneous reindex tasks."),
+            ("tier_preference", "data_hot", str, "Destination allocation tier."),
+            ("refresh_interval", "-1", str, "Refresh interval during copying."),
+            ("total_fields_limit", 10000, int, "Destination mapping field limit."),
+            ("dynamic", "false", str, "Destination dynamic mapping mode."),
+            ("copy_aliases", False, parse_boolean, "Permit an explicit alias switch."),
+            ("copy_lifecycle", False, parse_boolean, "Restore ILM during finalization."),
+            ("allow_write_index", False, parse_boolean, "Allow copying a write index."),
+            ("poll_interval", 10, float, "Seconds between task polls."),
+            ("stop_on_error", True, parse_boolean, "Stop scheduling new tasks on failure."),
+        )
     )
 
     ASSET_FIELDS = (
@@ -619,6 +668,7 @@ class ArgParser:
             self.SETUP_KIBANA,
             self.UPGRADES,
             self.MIGRATE,
+            self.REINDEX,
         }:
             raise ValueError(f"Unsupported configuration profile: {profile}.")
         self.profile = profile
@@ -682,6 +732,8 @@ class ArgParser:
             return "Upgrade stored statistics and optionally the configured Kibana assets."
         if self.profile == self.MIGRATE:
             return "Migrate stored index states or copy statistics to a new index."
+        if self.profile == self.REINDEX:
+            return "Reindex selected indices and verify the resulting copies."
         return "Create Elasticsearch statistics indices and Kibana dashboards."
 
     def _fields(self) -> tuple[ConfigField, ...]:
@@ -689,6 +741,11 @@ class ArgParser:
         LOGGER.debug("Running ArgParser._fields")
         if self.profile == self.INDICES_STATISTICS:
             profile_fields = self.INDICES_FIELDS
+        elif self.profile == self.REINDEX:
+            profile_fields = (
+                replace(self.INDEX_SELECTION, default=None, legacy_environment_variables=()),
+                self.INDEX_EXCLUSIONS, self.MODULES_FIELD, *self.REINDEX_FIELDS,
+            )
         elif self.profile == self.MIGRATE:
             profile_fields = (self.MODULES_FIELD,)
         elif self.profile == self.SETUP_ELASTICSEARCH:
