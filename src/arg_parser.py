@@ -12,6 +12,7 @@ from typing import Any
 
 from dotenv import load_dotenv
 
+from action_registry import COMPARE_IDS_MODULE
 from action_registry import COMPARE_S3_MODULE
 from action_registry import DATA_ANALYTICS_MODULE
 from action_registry import MIGRATE_MODULE
@@ -233,6 +234,12 @@ def parse_modules(value: str | Sequence[str]) -> dict[str, tuple[str, ...] | Non
                 )
             modules[module_name] = (action,)
             continue
+        if module_name == COMPARE_IDS_MODULE:
+            names = tuple(dict.fromkeys(name.strip() for name in method_expression[:-1].split(",")))
+            if any(not name or name == "_all" or any(c in name for c in "*?[]:<> ;") for name in names):
+                raise ConfigurationError("Specify compare_ids[index_or_alias,...] with literal names.")
+            modules[module_name] = names
+            continue
         if module_name == COMPARE_S3_MODULE:
             modules[module_name] = parse_compare_s3(method_expression[:-1])
             continue
@@ -341,7 +348,8 @@ class ArgParser:
         environment_variable="MODULES",
         flags=("-m", "--modules"),
         help_text=(
-            "Comma-separated modules including verify_snapshots[left,inner,right;repo1,repo2;0,1] and "
+            "Comma-separated modules including compare_ids[index_or_alias,...], "
+            "verify_snapshots[left,inner,right;repo1,repo2;0,1] and "
             "compare_s3[left,inner,right;repo1;repo2;0,1] (percentage required for inner) "
             "or a standalone reindex[plan], reindex[run] or migration: migrate[deleted], "
             "migrate[docs_count_zero], migrate[indices;<old_index>;<new_index>,<mode>]. "

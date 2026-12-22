@@ -492,6 +492,32 @@ Elasticsearch reindex tasks and destination before choosing a new suffix.
 
 Each option in the table has a CLI equivalent such as `--reindex-slices 32`.
 
+## Find duplicate document IDs
+
+Use `compare_ids` with a single alias or a comma-separated list of index names
+and aliases on the monitored Elasticsearch cluster (`ELASTIC_HOST`).
+
+```dotenv
+MODULES=compare_ids[indices_statistics]
+```
+
+```bash
+uv run python src/entrypoint.py 'compare_ids[indices_statistics-000001,indices_statistics-000002]'
+```
+
+The report compares the exact stored `_id` values across all selected documents.
+It honors alias filters and counts a document reached through multiple names
+only once. The scan reads metadata without fetching `_source`. It uses a
+temporary SQLite database that closes and disappears after the comparison.
+The module makes no changes to Elasticsearch.
+
+Each repeated ID appears with its occurrence count, concrete indices and any
+custom routing values. The summary counts all documents, distinct IDs, IDs
+appearing more than once, and extra occurrences beyond the first. For example,
+one ID in three indices contributes one duplicate ID and two extra occurrences.
+Finding duplicates is a successful report. An unavailable index or incomplete
+scan fails the command.
+
 ## Compare snapshot sizes
 
 Choose one to three reports in the first parameter. Each repository is read

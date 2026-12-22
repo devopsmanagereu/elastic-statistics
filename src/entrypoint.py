@@ -6,6 +6,7 @@ from pathlib import Path
 import subprocess
 import sys
 
+from action_registry import COMPARE_IDS_MODULE
 from action_registry import COMPARE_S3_MODULE
 from action_registry import DATA_ANALYTICS_MODULE
 from action_registry import DELETE_ALL_ASSETS_MODULE
@@ -28,6 +29,7 @@ MODULE_SCRIPTS = {
     INDICES_STATISTICS_MODULE: "indices_statistics.py",
     SNAPSHOT_STATISTICS_MODULE: "snapshots_statistics.py",
     DATA_ANALYTICS_MODULE: "data_analytics.py",
+    COMPARE_IDS_MODULE: "compare_ids.py",
     COMPARE_S3_MODULE: "compare_s3.py",
     VERIFY_SNAPSHOTS_MODULE: "verify_snapshots.py",
     SETUP_MODULE: "setup.py",
@@ -77,6 +79,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     LOGGER.debug("Running main")
     arguments = list(sys.argv[1:] if argv is None else argv)
     if arguments and arguments[0].startswith((
+        f"{COMPARE_IDS_MODULE}[",
         f"{MIGRATE_MODULE}[", f"{REINDEX_MODULE}[", f"{COMPARE_S3_MODULE}[", f"{VERIFY_SNAPSHOTS_MODULE}[",
     )):
         arguments.insert(0, "--modules")
