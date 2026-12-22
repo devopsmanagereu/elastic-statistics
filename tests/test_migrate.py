@@ -1,4 +1,4 @@
-"""Verify migration selection, schema conversion and create-only bulk writes."""
+"""Verify migration selection, schema conversion and duplicate handling."""
 
 from unittest.mock import Mock, call
 
@@ -17,6 +17,9 @@ SELECTOR = "migrate[indices;old;new]"
 
 @pytest.mark.parametrize(("selector", "selection"), [
     (SELECTOR, ("indices", "old", "new")),
+    ("migrate[indices;old;new,stop]", ("indices", "old", "new", "stop")),
+    ("migrate[indices;old;new,overwrite_older]", ("indices", "old", "new", "overwrite_older")),
+    ("migrate[indices;old;new,overwrite_always]", ("indices", "old", "new", "overwrite_always")),
     ("migrate[deleted]", ("deleted",)),
     ("migrate[docs_count_zero]", ("docs_count_zero",)),
 ])
@@ -41,6 +44,9 @@ def test_migration_dispatch(monkeypatch, selector, selection, mode):
     "migrate[indices;old;]", "migrate[indices;old;old]", "migrate[snapshots;old;new]",
     "migrate[indices;old;new;extra]", "migrate[indices,old,new]", "migrate[indices;*;new]",
     "migrate[indices;old;_all]", SELECTOR + ",indices_statistics",
+    "migrate[indices;old;new,]", "migrate[indices;old;new,overwrite]",
+    "migrate[indices;old;new,stop,overwrite_always]", "migrate[deleted,stop]",
+    "migrate[indices;old;old,overwrite_always]", "migrate[indices;old;new,stop],setup",
     "migrate[deleted;old;new]", "migrate[docs_count_zero;]", "migrate[deleted,docs_count_zero]",
     "migrate[deleted],indices_statistics", "indices_statistics,migrate[docs_count_zero]",
 ])
@@ -202,6 +208,90 @@ def test_checks_final_count(migration):
     client.count.side_effect = [{"count": n, "_shards": {"failed": 0}} for n in (1, 0)]
     with pytest.raises(RuntimeError, match="Expected 1 documents in new, found 0"):
         migrate.run_migrate(client, config)
+
+
+def select_mode(config, mode):
+    config["modules"] = parse_modules(f"migrate[indices;old;new,{mode}]")
+
+
+def counts(client, *values):
+    client.count.side_effect = [{"count": n, "_shards": {"failed": 0}} for n in values]
+
+
+def test_explicit_stop_aborts_on_recalculated_duplicate(migration):
+    client, scan, config = migration
+    select_mode(config, "stop")
+    scan.return_value = [hit(), {**hit(), "_id": "different", "_index": "old-000002"}]
+    with pytest.raises(ValueError, match="Duplicate recalculated ID"):
+        migrate.run_migrate(client, config)
+    client.indices.create.assert_not_called()
+    client.bulk.assert_not_called()
+
+
+@pytest.mark.parametrize(("mode", "reverse", "winner"), [
+    ("overwrite_older", False, 2), ("overwrite_older", True, 2),
+    ("overwrite_always", False, 2), ("overwrite_always", True, 1),
+])
+def test_source_winner_and_unique_count(migration, mode, reverse, winner):
+    client, scan, config = migration
+    select_mode(config, mode)
+    counts(client, 2, 1)
+    older = hit(docs_count=1, **{"@timestamp": "2023-02-01T12:00:00+02:00"})
+    newer = hit(docs_count=2, last_update="2023-02-01T11:00:00Z",
+                **{"@timestamp": "2022-01-01T00:00:00Z"})
+    scan.return_value = [newer, older] if reverse else [older, newer]
+    migrate.run_migrate(client, config)
+    action, document = decode_bulk(client.bulk.call_args.kwargs["operations"])
+    assert action == {"create": {"_index": "new", "_id": "a#logs-sales-000003"}}
+    assert document["docs_count"] == winner
+
+
+def test_equal_source_times_prefer_higher_generation(migration):
+    client, scan, config = migration
+    select_mode(config, "overwrite_older")
+    counts(client, 3, 1)
+    scan.return_value = [
+        {**hit(docs_count=i), "_index": f"old-{i:06d}"} for i in (1, 3, 2)
+    ]
+    migrate.run_migrate(client, config)
+    _, document = decode_bulk(client.bulk.call_args.kwargs["operations"])
+    assert document["docs_count"] == 3
+
+
+@pytest.mark.parametrize(("mode", "dates", "replace"), [
+    ("overwrite_older", {"@timestamp": "2023-02-01T09:00:00Z"}, True),
+    ("overwrite_older", {"last_update": "2023-02-01T12:00:00+02:00"}, False),
+    ("overwrite_older", {"last_update": "2024-01-01T00:00:00Z",
+                         "@timestamp": "2022-01-01T00:00:00Z"}, False),
+    ("overwrite_always", {"last_update": "2024-01-01T00:00:00Z"}, True),
+    ("overwrite_always", {}, True),
+])
+def test_destination_overwrites_in_original_generation(migration, mode, dates, replace):
+    client, scan, config = migration
+    select_mode(config, mode)
+    client.indices.exists.return_value = True
+    client.indices.get.return_value = {
+        f"new-{i}": {"aliases": {"new": {"is_write_index": i == 2}}, "mappings": {}}
+        for i in (1, 2)
+    }
+    client.indices.get_mapping.return_value = {"old-1": {}}
+    target = {"_id": "a#logs-sales-000003", "_index": "new-1", "_source": dates,
+              "_seq_no": 0, "_primary_term": 4}
+    counts(client, 2, 1, 2)
+    scan.side_effect = [[hit(), hit("b")], [target]]
+    client.bulk.return_value["items"] = [{"create": {"status": 201}}]
+    if replace:
+        client.bulk.return_value["items"].insert(0, {"index": {"status": 200}})
+    migrate.run_migrate(client, config)
+    lines = decode_bulk(client.bulk.call_args.kwargs["operations"])
+    assert lines[-2] == {"create": {"_index": "new", "_id": "b#logs-sales-000003"}}
+    if replace:
+        assert lines[0] == {"index": {
+            "_index": "new-1", "_id": target["_id"], "if_seq_no": 0, "if_primary_term": 4,
+        }}
+        assert lines[1]["cluster_uuid"] == "a"
+    else:
+        assert len(lines) == 2
 
 
 def state_hit(name, cluster="local", generation=1):

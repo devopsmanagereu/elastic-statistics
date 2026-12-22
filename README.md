@@ -280,16 +280,37 @@ processes only records that still have the legacy state.
 
 ### Migrate primary index statistics to a new index
 
-Use `migrate[indices;<old_indices_statistics_index>;<new_indices_statistics_index>]`
-to copy every document visible through a source index or alias on the statistics
+Use `migrate[indices;<old_indices_statistics_index>;<new_indices_statistics_index>,<mode>]`
+to migrate documents visible through a source index or alias on the statistics
 storage cluster. Pause writers to both indices first. Run the module on its own
 and quote the selector so the shell passes the semicolons through.
 
 ```bash
-uv run python src/entrypoint.py 'migrate[indices;indices_statistics_old;indices_statistics_new]'
+uv run python src/entrypoint.py 'migrate[indices;indices_statistics_old;indices_statistics_new,overwrite_older]'
 ```
 
 The same selector works with `--modules` or the `MODULES` environment variable.
+
+```dotenv
+MODULES=migrate[indices;indices_statistics_old;indices_statistics_new,overwrite_older]
+```
+
+The mode after the comma controls collisions on the recalculated document ID.
+Omitting the comma and mode preserves the default `stop` behavior.
+
+| Mode | Duplicate ID in the source | ID already in the destination |
+| --- | --- | --- |
+| `stop` | Abort before writing | Abort before writing |
+| `overwrite_older` | Keep the newest source document | Replace only if the source is strictly newer |
+| `overwrite_always` | Keep the last document read | Replace regardless of age |
+
+`overwrite_older` compares `last_update` in UTC, falling back to `@timestamp`
+for each document. Equal source times favor the higher rollover generation,
+then the first document read. A tie with the destination preserves its document.
+If a matching destination document lacks both dates, the migration stops before
+writing. Elasticsearch scan order can vary between runs, so
+`overwrite_always` can select different source duplicates on repeated runs.
+
 The source includes all clusters and rollover generations, regardless of
 collection filters. The module uses the current `IndexStatistics` model,
 recomputes each ID as `cluster_uuid#index`, and converts historical sizes to
@@ -305,12 +326,14 @@ separate, point `ELASTIC_HOST` at the cluster that produced the legacy records.
 A missing destination is created with the current mapping and metadata settings.
 With `INDICES_STATISTICS_ILM_POLICY` set, it is created as a rollover alias.
 For an existing destination, the command checks all generations for ID conflicts
-and adds missing fields to the write index. Use the same metadata field names
-as the source. Missing index names, unmapped data, duplicate IDs and
+and adds missing fields to affected indices. Use the same metadata field names
+as the source. Missing index names, unmapped data and
 overlapping source and destination indices stop the migration before bulk writes.
 
-Bulk requests use `create` to prevent overwrites. The command verifies the
-destination count after refresh. A bulk failure can leave a partial copy.
+New IDs use `create`. Replacements use conditional `index` operations in each
+matching physical index so concurrent changes cause a version conflict.
+The final count must increase only by the number of new unique IDs.
+A bulk failure can leave a partial copy.
 Check the retained files in `bulk/` before retrying with a fresh destination.
 The source stays intact. After verification, set `INDICES_STATISTICS_INDEX_NAME`
 to the new name before resuming collection.

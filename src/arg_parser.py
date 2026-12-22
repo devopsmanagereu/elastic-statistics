@@ -30,6 +30,7 @@ from common import parse_name_patterns
 LOGGER = logging.getLogger(__name__)
 Config = dict[str, Any]
 RequiredWhen = Callable[[Config], bool]
+MIGRATION_MODES = ("stop", "overwrite_older", "overwrite_always")
 
 
 def never_required(_config: Config) -> bool:
@@ -239,19 +240,25 @@ def parse_modules(value: str | Sequence[str]) -> dict[str, tuple[str, ...] | Non
             modules[module_name] = parse_verify_snapshots(method_expression[:-1])
             continue
         if module_name == MIGRATE_MODULE:
-            parts = tuple(part.strip() for part in method_expression[:-1].split(";"))
-            if len(definitions) == 1 and parts in (("deleted",), ("docs_count_zero",)):
+            expression, comma, mode = method_expression[:-1].partition(",")
+            parts = tuple(part.strip() for part in expression.split(";"))
+            if len(definitions) == 1 and not comma and parts in (("deleted",), ("docs_count_zero",)):
                 modules[module_name] = parts
                 continue
             if len(definitions) != 1 or len(parts) != 3 or parts[0] != "indices":
                 raise ConfigurationError(
                     "Select migrate[deleted], migrate[docs_count_zero] or "
-                    "migrate[indices;<old_index>;<new_index>] on its own."
+                    "migrate[indices;<old_index>;<new_index>,<mode>] on its own."
                 )
             for name in parts[1:]:
                 validate_migration_index(name)
             if parts[1] == parts[2]:
                 raise ConfigurationError("Migration source and destination must be different.")
+            if comma:
+                mode = mode.strip()
+                if mode not in MIGRATION_MODES:
+                    raise ConfigurationError(f"Expected migration mode in {MIGRATION_MODES}.")
+                parts = (*parts, mode)
             modules[module_name] = parts
             continue
         if not separator:
@@ -337,7 +344,8 @@ class ArgParser:
             "Comma-separated modules including verify_snapshots[left,inner,right;repo1,repo2;0,1] and "
             "compare_s3[left,inner,right;repo1;repo2;0,1] (percentage required for inner) "
             "or a standalone reindex[plan], reindex[run] or migration: migrate[deleted], "
-            "migrate[docs_count_zero], migrate[indices;<old_index>;<new_index>]."
+            "migrate[docs_count_zero], migrate[indices;<old_index>;<new_index>,<mode>]. "
+            "Migration modes are stop (default), overwrite_older and overwrite_always."
         ),
         default="indices_statistics",
         converter=parse_modules,

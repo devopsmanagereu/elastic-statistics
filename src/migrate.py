@@ -1,13 +1,17 @@
 """Copy primary index statistics or migrate legacy states in place."""
 
 from collections import Counter
+from dataclasses import dataclass
+from datetime import datetime
 from itertools import batched
+import json
 import logging
+from tempfile import TemporaryFile
 
 from elasticsearch9.helpers import scan
 
 from action_registry import MIGRATE_MODULE
-from arg_parser import ArgParser, validate_migration_index
+from arg_parser import ArgParser, MIGRATION_MODES, validate_migration_index
 from bulk_writer import bulk_write_session
 from common import (
     ConfigurationError,
@@ -16,7 +20,7 @@ from common import (
     run_statistics_script,
 )
 from IndexStatistics import IndexStatistics
-from indices_statistics import get_index_metadata
+from indices_statistics import get_index_metadata, parse_datetime_as_utc
 from setup import (
     INDICES_STATISTICS_MAPPINGS,
     add_missing_mapping_properties,
@@ -35,6 +39,7 @@ def convert_index_statistics(source, config):
     """Normalize legacy fields while retaining the version that measured the index."""
     source = dict(source)
     source.pop("hourly_logs", None)
+    source.pop("@date", None)
     for field in ("cluster_uuid", "index"):
         if not isinstance(source.get(field), str) or not source[field].strip():
             raise ValueError(f"Missing or invalid {field}")
@@ -64,13 +69,95 @@ def refreshed_count(client, index):
     return result["count"]
 
 
-def prepare_destination(client, source, destination, config, mappings, document_ids):
-    """Check all generations for collisions before changing the write index."""
+@dataclass(frozen=True, slots=True)
+class Candidate:
+    """Locate a converted document on disk without retaining its payload in memory."""
+
+    offset: int
+    updated: datetime
+    generation: int
+
+
+def select_source_documents(es_client, hits, config, mappings, mode, spool):
+    """Select one document per recalculated ID before touching the destination."""
+    candidates = {}
+    fallback_cluster_uuid = None
+    scanned = 0
+    for hit in hits:
+        scanned += 1
+        try:
+            fields = hit["_source"]
+            uuid = fields.get("cluster_uuid")
+            if uuid is None or (isinstance(uuid, str) and not uuid.strip()):
+                if fallback_cluster_uuid is None:
+                    # The monitored cluster may differ from statistics storage.
+                    fallback_cluster_uuid = get_cluster_uuid(es_client)
+                    LOGGER.info("Using cluster UUID %s for legacy documents", fallback_cluster_uuid)
+                fields = {**fields, "cluster_uuid": fallback_cluster_uuid}
+            statistics = convert_index_statistics(fields, config)
+            document_id = statistics.document_id
+            if mode == "stop" and document_id in candidates:
+                raise ValueError(f"Duplicate recalculated ID {document_id!r}")
+            document = statistics.to_document()
+            unknown = document.keys() - mappings["properties"].keys()
+            if unknown:
+                raise ValueError(f"Unmapped fields: {sorted(unknown)}")
+            suffix = hit["_index"].rpartition("-")[2]
+            generation = int(suffix) if suffix.isdecimal() else 0
+            updated = statistics.last_update or statistics.timestamp
+            previous = candidates.get(document_id)
+            if previous is not None:
+                LOGGER.warning("Duplicate recalculated ID %r in %s (%s)", document_id, hit["_index"], mode)
+                if mode == "overwrite_older" and (updated, generation) <= (
+                    previous.updated, previous.generation
+                ):
+                    continue
+            candidates[document_id] = Candidate(spool.tell(), updated, generation)
+            spool.write(json.dumps(document, allow_nan=False).encode() + b"\n")
+        except (KeyError, TypeError, ValueError, OverflowError) as error:
+            raise ValueError(
+                f"Cannot migrate {hit['_index']}/{hit['_id']}: {error}"
+            ) from error
+    return scanned, candidates
+
+
+def destination_matches(client, destination, candidates, mode):
+    """Track every existing ID, including those too recent to replace."""
+    matches = {}
+    hits = scan(
+        client, index=destination, allow_partial_search_results=False,
+        source=["last_update", "@timestamp"] if mode == "overwrite_older" else False,
+        seq_no_primary_term=mode != "stop",
+    )
+    for hit in hits:
+        document_id = hit["_id"]
+        if document_id not in candidates:
+            continue
+        if mode == "stop":
+            raise ConfigurationError(
+                f"Destination already contains {hit['_index']}/{document_id}."
+            )
+        replacements = matches.setdefault(document_id, [])
+        if mode == "overwrite_older":
+            fields = hit.get("_source", {})
+            updated = fields.get("last_update") or fields.get("@timestamp")
+            if not updated:
+                raise ConfigurationError(
+                    f"Cannot determine age of {hit['_index']}/{document_id}."
+                )
+            if candidates[document_id].updated <= parse_datetime_as_utc(updated):
+                continue
+        replacements.append(hit)
+    return matches
+
+
+def prepare_destination(client, source, destination, config, mappings, candidates, mode):
+    """Check all generations for collisions before changing any mappings."""
     if not client.indices.exists(index=destination):
         create_indices_statistics_index(
             client, {**config, "indices_statistics_index_name": destination}
         )
-        return 0
+        return 0, {}
 
     targets = client.indices.get(index=destination)
     if set(targets).intersection(client.indices.get_mapping(index=source)):
@@ -85,68 +172,66 @@ def prepare_destination(client, source, destination, config, mappings, document_
     if len(writable) != 1:
         raise ConfigurationError(f"Expected one write index for {destination!r}.")
 
-    name = writable[0]
-    definition = targets[name]
-    properties = definition["mappings"].setdefault("properties", {})
-    expected = {k: v for k, v in mappings["properties"].items() if k in properties}
-    differences = configuration_differences(expected, properties)
-    if differences:
-        raise ConfigurationError(f"Incompatible mapping for {name!r}: {differences[0]}")
-
     existing = refreshed_count(client, destination)
-    if existing:
-        for hit in scan(client, index=destination, source=False):
-            if hit["_id"] in document_ids:
-                raise ConfigurationError(
-                    f"Destination already contains {hit['_index']}/{hit['_id']}."
-                )
-    add_missing_mapping_properties(client, name, mappings, definition)
-    return existing
+    matches = destination_matches(client, destination, candidates, mode) if existing else {}
+    affected = {hit["_index"] for hits in matches.values() for hit in hits}
+    if len(matches) < len(candidates):
+        affected.add(writable[0])
+    for name in affected:
+        properties = targets[name]["mappings"].setdefault("properties", {})
+        expected = {k: v for k, v in mappings["properties"].items() if k in properties}
+        differences = configuration_differences(expected, properties)
+        if differences:
+            raise ConfigurationError(f"Incompatible mapping for {name!r}: {differences[0]}")
+    for name in affected:
+        add_missing_mapping_properties(client, name, mappings, targets[name])
+    return existing, matches
 
 
-def migrate_indices(es_client, config, source, destination):
-    """Stage documents from all clusters and submit create-only bulk requests."""
+def migrate_indices(es_client, config, source, destination, mode="stop"):
+    """Resolve source duplicates and conditionally replace matching destination hits."""
+    if mode not in MIGRATION_MODES:
+        raise ConfigurationError(f"Unknown migration mode: {mode!r}")
     client = get_statistics_elasticsearch_client(es_client, config)
     mappings = mappings_with_index_metadata(INDICES_STATISTICS_MAPPINGS, config)
     expected = refreshed_count(client, source)
-    document_ids = set()
-    fallback_cluster_uuid = None
-    with bulk_write_session(client, config) as writer:
-        for hit in scan(client, index=source):
-            try:
-                fields = hit["_source"]
-                uuid = fields.get("cluster_uuid")
-                if uuid is None or (isinstance(uuid, str) and not uuid.strip()):
-                    if fallback_cluster_uuid is None:
-                        # The monitored cluster may differ from statistics storage.
-                        fallback_cluster_uuid = get_cluster_uuid(es_client)
-                        LOGGER.info("Using cluster UUID %s for legacy documents", fallback_cluster_uuid)
-                    fields = {**fields, "cluster_uuid": fallback_cluster_uuid}
-                statistics = convert_index_statistics(fields, config)
-                document_id = statistics.document_id
-                if document_id in document_ids:
-                    raise ValueError(f"Duplicate recalculated ID {document_id!r}")
-                document = statistics.to_document()
-                unknown = document.keys() - mappings["properties"].keys()
-                if unknown:
-                    raise ValueError(f"Unmapped fields: {sorted(unknown)}")
-                writer.add("create", destination, document, document_id)
-                document_ids.add(document_id)
-            except (KeyError, TypeError, ValueError, OverflowError) as error:
-                raise ValueError(
-                    f"Cannot migrate {hit['_index']}/{hit['_id']}: {error}"
-                ) from error
-
-        if len(document_ids) != expected:
-            raise RuntimeError(f"Expected {expected} source documents, read {len(document_ids)}.")
-        existing = prepare_destination(client, source, destination, config, mappings, document_ids)
-
-    actual = refreshed_count(client, destination)
-    if actual != existing + expected:
-        raise RuntimeError(
-            f"Expected {existing + expected} documents in {destination}, found {actual}."
+    with TemporaryFile() as spool:
+        scanned, candidates = select_source_documents(
+            es_client, scan(client, index=source), config, mappings, mode, spool
         )
-    LOGGER.info("Migrated %d documents from %s to %s", expected, source, destination)
+        if scanned != expected:
+            raise RuntimeError(f"Expected {expected} source documents, read {scanned}.")
+        existing, matches = prepare_destination(
+            client, source, destination, config, mappings, candidates, mode
+        )
+        with bulk_write_session(client, config) as writer:
+            for document_id, candidate in candidates.items():
+                replacements = matches.get(document_id)
+                if replacements == []:
+                    continue
+                spool.seek(candidate.offset)
+                document = json.loads(spool.readline())
+                if replacements is None:
+                    writer.add("create", destination, document, document_id)
+                    continue
+                for hit in replacements:
+                    writer.add(
+                        "index", hit["_index"], document, document_id,
+                        if_seq_no=hit["_seq_no"], if_primary_term=hit["_primary_term"],
+                    )
+
+    created = len(candidates) - len(matches)
+    actual = refreshed_count(client, destination)
+    if actual != existing + created:
+        raise RuntimeError(
+            f"Expected {existing + created} documents in {destination}, found {actual}."
+        )
+    LOGGER.info(
+        "Migrated %s to %s (%s): scanned=%d, source duplicates=%d, created=%d, "
+        "replaced=%d, retained IDs=%d",
+        source, destination, mode, scanned, scanned - len(candidates), created,
+        sum(map(len, matches.values())), sum(not hits for hits in matches.values()),
+    )
 
 
 def current_index_states(es_client, names):
@@ -246,13 +331,16 @@ def run_migrate(es_client, config):
     match config["modules"].get(MIGRATE_MODULE):
         case ("indices", source, destination):
             migrate_indices(es_client, config, source, destination)
+        case ("indices", source, destination, mode):
+            migrate_indices(es_client, config, source, destination, mode)
         case ("deleted",):
             migrate_states(es_client, config, "deleted_from_cluster")
         case ("docs_count_zero",):
             migrate_states(es_client, config, "docs_count_zero")
         case _:
             raise ConfigurationError(
-                "Specify migrate[deleted], migrate[docs_count_zero] or migrate[indices;<old_index>;<new_index>]."
+                "Specify migrate[deleted], migrate[docs_count_zero] or "
+                "migrate[indices;<old_index>;<new_index>,<mode>]."
             )
 
 
